@@ -100,7 +100,6 @@ export const en = {
   "projects.recentGithub": "GitHub · {branch}",
   "projects.recentLocal": "Local folder",
   "projects.localFolder": "Folder · {count} files",
-  "projects.localFolderTruncated": "Folder · first 900 files shown",
   "projects.githubDescription": "GitHub · read-only",
   "projects.current": "Current",
   "projects.close": "Close",

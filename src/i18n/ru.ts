@@ -102,7 +102,6 @@ export const ru: Catalog = {
   "projects.recentGithub": "GitHub · {branch}",
   "projects.recentLocal": "Локальная папка",
   "projects.localFolder": "Папка · файлов: {count}",
-  "projects.localFolderTruncated": "Папка · показаны первые 900 файлов",
   "projects.githubDescription": "GitHub · только чтение",
   "projects.current": "Текущий",
   "projects.close": "Закрыть",

@@ -102,7 +102,6 @@ export const zhCN: Catalog = {
   "projects.recentGithub": "GitHub · {branch}",
   "projects.recentLocal": "本地文件夹",
   "projects.localFolder": "文件夹 · 文件数：{count}",
-  "projects.localFolderTruncated": "文件夹 · 仅显示前 900 个文件",
   "projects.githubDescription": "GitHub · 只读",
   "projects.current": "当前",
   "projects.close": "关闭",

@@ -1299,14 +1299,14 @@ export class App {
       if (node.path.toLowerCase().includes(q)) return true;
       return node.children?.some(matches) ?? false;
     };
-    const rows: HTMLElement[] = [];
+    const rows = document.createDocumentFragment();
     const walk = (node: FileNode, depth: number) => {
       for (const child of node.children ?? []) {
         if (!matches(child)) continue;
         const expanded = this.state.treeExpanded.has(child.path) || Boolean(q);
         const active = child.path === this.state.activePath;
         if (child.kind === 'dir') {
-          rows.push(h('div', {
+          rows.append(h('div', {
             class: `tree-row dir${active ? ' active' : ''}`,
             style: `--depth:${depth}`,
             dataset: { path: child.path, kind: 'dir' },
@@ -1325,7 +1325,7 @@ export class App {
           if (expanded) walk(child, depth + 1);
         } else {
           const badge = iconBadge(child.path);
-          rows.push(h('div', {
+          rows.append(h('div', {
             class: `tree-row file${active ? ' active' : ''}`,
             style: `--depth:${depth}`,
             dataset: { path: child.path, kind: 'file' },
@@ -1343,11 +1343,11 @@ export class App {
       }
     };
     walk(root, 0);
-    if (!rows.length) {
+    if (!rows.hasChildNodes()) {
       host.append(h('div', { class: 'tree-empty', text: q ? t('common.noMatches') : t('tree.empty') }));
       return;
     }
-    host.append(...rows);
+    host.append(rows);
   }
 
   private showTreeContext(event: MouseEvent, path: string): void {

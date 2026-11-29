@@ -24,26 +24,31 @@ export function isProbablyText(path: string): boolean {
 
 export function buildTree(paths: string[]): FileNode {
   const root: FileNode = { name: '', path: '', kind: 'dir', children: [] };
+  const nodes = new Map<string, FileNode>();
   for (const raw of paths) {
     const clean = raw.replace(/^\/+/, '').replace(/\/+$/, '');
     if (!clean) continue;
     const parts = clean.split('/');
     let cursor = root;
-    parts.forEach((part, index) => {
-      const path = parts.slice(0, index + 1).join('/');
+    let path = '';
+    for (const [index, part] of parts.entries()) {
+      if (!cursor.children) break;
+      path = index === 0 ? part : `${path}/${part}`;
       const isFile = index === parts.length - 1;
-      let child = cursor.children?.find((item) => item.name === part);
+      let child = nodes.get(path);
       if (!child) {
         child = { name: part, path, kind: isFile ? 'file' : 'dir', ...(isFile ? {} : { children: [] }) };
-        cursor.children?.push(child);
+        cursor.children.push(child);
+        nodes.set(path, child);
       }
-      if (!isFile) cursor = child;
-    });
+      cursor = child;
+    }
   }
+  const collator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
   const sort = (node: FileNode) => {
     node.children?.sort((a, b) => {
       if (a.kind !== b.kind) return a.kind === 'dir' ? -1 : 1;
-      return a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true });
+      return collator.compare(a.name, b.name);
     });
     node.children?.forEach(sort);
   };
@@ -148,32 +153,29 @@ export async function createLocalProject(): Promise<ProjectSource> {
   const root = await window.showDirectoryPicker({ mode: 'readwrite' });
   const handles = new Map<string, AnyFileHandle>();
   const paths: string[] = [];
-  let truncated = false;
 
-  async function walk(dir: AnyDirHandle, prefix: string, depth: number): Promise<void> {
-    if (depth > 12 || paths.length > 900) { truncated = true; return; }
+  async function walk(dir: AnyDirHandle, prefix: string): Promise<void> {
     for await (const handle of dir.values()) {
-      if (paths.length > 900) { truncated = true; break; }
       if (handle.name.startsWith('.') && handle.name !== '.env.example') continue;
       const path = prefix ? `${prefix}/${handle.name}` : handle.name;
       if (handle.kind === 'directory') {
         if (HEAVY_DIRS.has(handle.name)) continue;
-        await walk(handle as AnyDirHandle, path, depth + 1);
+        await walk(handle, path);
       } else if (isProbablyText(path)) {
-        handles.set(path, handle as AnyFileHandle);
+        handles.set(path, handle);
         paths.push(path);
       }
     }
   }
 
-  await walk(root, '', 0);
+  await walk(root, '');
   const tree = buildTree(paths);
   const project: ProjectSource = {
     id: idFor({ kind: 'local', name: root.name }),
     name: root.name,
     kind: 'local',
     branch: 'local',
-    description: truncated ? t('projects.localFolderTruncated') : t('projects.localFolder', { count: paths.length }),
+    description: t('projects.localFolder', { count: paths.length }),
     color: '#f2cc60',
     tree,
     files: flattenFiles(tree),
