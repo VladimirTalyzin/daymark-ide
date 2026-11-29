@@ -1,0 +1,40 @@
+:root {
+  color-scheme: dark;
+  --dm-bg: #0f1115;
+  --dm-surface: #151922;
+  --dm-border: #242b37;
+  --dm-text: #d5dbe6;
+  --dm-muted: #8b94a7;
+  --dm-accent: #5eead4;
+  --dm-radius: 8px;
+}
+
+.app-shell {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) 340px;
+  height: 100vh;
+  background: var(--dm-bg);
+  color: var(--dm-text);
+  font: 13px/1.5 ui-sans-serif, system-ui, sans-serif;
+}
+
+.tool-rail {
+  border-right: 1px solid var(--dm-border);
+  padding: 8px 6px;
+}
+
+.editor {
+  background: var(--dm-surface);
+  border: 1px solid var(--dm-border);
+  border-radius: var(--dm-radius);
+}
+
+.side-panel {
+  border-left: 1px solid var(--dm-border);
+  padding: 16px;
+}
+
+@media (max-width: 900px) {
+  .app-shell { grid-template-columns: 44px minmax(0, 1fr); }
+  .side-panel { display: none; }
+}
