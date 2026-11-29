@@ -1,0 +1,6 @@
+node_modules/
+dist/
+.npm-cache/
+shots/
+.DS_Store
+*.log

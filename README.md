@@ -1,30 +1,223 @@
-# Daymark Demo
+# Daymark IDE
 
-A small project to try the editor. Everything runs locally: the files live in
-memory and your edits are saved on this device.
+Daymark aims to give everyone a fast, free IDE that runs in a browser and can be installed as a desktop web app. Open a local folder or a GitHub repository, edit your code with CodeMirror 6, and commit and push from the same window. Tools such as Python and code formatting load when you use them, keeping startup fast.
 
-## Things to try
+[Project website](https://daymark.pautina.net) · [Install locally](#install-locally) · [Contribute](#contribute) · [Инструкция на русском](#установка-и-участие)
 
-- Open `src/main.ts` — highlighting, autocomplete and formatting.
-- Press `Ctrl/Cmd + K` — the command palette and quick file switching.
-- Pin a tab with the pin button: pinned tabs are never closed automatically.
-- Open `Alt + 4` — Capability Center. Heavy features load only on demand.
-- Press `Alt + 5` — the Python console after enabling the browser runtime.
-- Look at `scripts/hello.py`, `scripts/api.php` and `data/config.json`.
+![Daymark IDE — dark theme](docs/screenshot.png)
 
-## Structure
+## Install locally
 
-```text
-src/        a tiny TypeScript app
-styles/     CSS tokens and layout
-scripts/    Python and PHP examples
-data/       settings
-notebooks/  a demo .ipynb
-docs/       keyboard shortcuts
+1. Install [Node.js LTS](https://nodejs.org/en/download) (22.12 or later). npm comes with it.
+2. Install [Git](https://git-scm.com/downloads) and open the command line for your system.
+
+   | System | Command line | Browser |
+   |---|---|---|
+   | macOS | Terminal | Chrome |
+   | Windows | Command Prompt (`cmd`) | Microsoft Edge or Chrome |
+   | Linux with KDE Plasma | Konsole | Chrome |
+
+3. Run these commands one at a time. If you prefer to skip Git, use **Code → Download ZIP** on the [repository page](https://github.com/VladimirTalyzin/daymark-ide), extract the archive, open the extracted folder in your command line, and start with `npm ci`.
+
+   ```sh
+   git clone https://github.com/VladimirTalyzin/daymark-ide.git
+   cd daymark-ide
+   npm ci
+   npm run build
+   npm run preview
+   ```
+
+4. Open [http://localhost:4173](http://localhost:4173) in the browser. Choose **Local folder** from the project menu in the top left and allow access to the folder you want to edit. Chrome and Edge support opening local folders directly.
+
+### Open Daymark in its own window
+
+On the editor page, click **Install** in the address bar when it appears. In Chrome on macOS, Windows or Linux, you can also use **⋮ → Cast, save, and share → Install page as app**. In Edge on Windows, use **… → More tools → Apps → Install this site as an app**. [Chrome help](https://support.google.com/chrome/answer/9658361?hl=en) · [Edge help](https://support.microsoft.com/en-us/edge/install-manage-or-uninstall-apps-in-microsoft-edge)
+
+Look for Daymark in Spotlight on macOS, Start on Windows, or the KDE Plasma application launcher on Linux. You can also find it at `chrome://apps` in Chrome or `edge://apps` in Edge.
+
+For local use, keep the preview terminal open while you work. To start it again later, run `npm run preview` from the project folder. Run `npm ci` and `npm run build` again after downloading an update. GitHub access and the first download of browser Python need an internet connection.
+
+## Contribute
+
+- **Report a bug or suggest a feature.** Search [GitHub Issues](https://github.com/VladimirTalyzin/daymark-ide/issues), then [open an issue](https://github.com/VladimirTalyzin/daymark-ide/issues/new) if you don't find a match. For bugs, include your OS, browser version, steps to reproduce, and what you expected to happen.
+- **Help build Daymark.** Improvements to code, translations and documentation are welcome. [Fork the repository](https://github.com/VladimirTalyzin/daymark-ide/fork), create a branch, run `npm test` and `npm run build`, and send a pull request describing your change.
+
+## Установка и участие
+
+Daymark IDE создаётся, чтобы у всех была быстрая и бесплатная среда разработки. Она открывается в браузере и может запускаться в отдельном окне. Редактор работает с локальными папками и репозиториями GitHub.
+
+1. Установите [Node.js LTS](https://nodejs.org/en/download) версии 22.12 или новее и [Git](https://git-scm.com/downloads). Откройте «Терминал» на macOS, командную строку (`cmd`) на Windows или Konsole на Linux с KDE Plasma.
+2. Выполните команды из [раздела установки](#install-locally). Если ставить Git не хочется, на [странице репозитория](https://github.com/VladimirTalyzin/daymark-ide) нажмите **Code → Download ZIP**, распакуйте архив и выполните команды с `npm ci` в распакованной папке.
+3. Откройте [http://localhost:4173](http://localhost:4173) в Chrome или Microsoft Edge. В меню проектов слева вверху выберите **Локальная папка** и разрешите доступ к нужной папке.
+4. Чтобы открыть редактор в отдельном окне, нажмите кнопку установки рядом с адресной строкой. В Chrome также можно выбрать **⋮ → Транслировать, сохранить, поделиться → Установить страницу как приложение**. В Edge на Windows откройте **… → Другие инструменты → Приложения** и выберите установку сайта как приложения. Ищите Daymark в Spotlight на macOS, в меню «Пуск» на Windows или в меню приложений KDE Plasma. [Справка Chrome](https://support.google.com/chrome/answer/9658361?hl=ru) · [Справка Edge](https://support.microsoft.com/ru-ru/edge/install-manage-or-uninstall-apps-in-microsoft-edge)
+
+Во время работы оставляйте командную строку с запущенным `npm run preview` открытой. При следующем запуске снова выполните `npm run preview` в папке проекта.
+
+Хотите помочь? Проверьте [GitHub Issues](https://github.com/VladimirTalyzin/daymark-ide/issues) и [создайте issue](https://github.com/VladimirTalyzin/daymark-ide/issues/new), если такой ошибки или предложения ещё нет. Для правки кода, перевода или документации [сделайте форк](https://github.com/VladimirTalyzin/daymark-ide/fork), проверьте изменения командами `npm test` и `npm run build` и отправьте pull request.
+
+## Light theme
+
+![Daymark IDE — light theme](docs/screenshot-light.png)
+
+## Status: v0.1
+
+This is the first working core. It already opens as a PWA, reads and writes GitHub repositories, publishes new repos, edits local folders, formats code, runs Python in the browser, and speaks English, Russian and Simplified Chinese. The server-side agent (LSP/DAP/terminal/SFTP) is the next step; its interface and connection point already exist in the Capability Center.
+
+### What works
+
+- **Backend-free core.** Vite + vanilla TypeScript + CodeMirror 6; no Express or native modules at startup.
+- **Project dropdown at the top left.** Demo project, local folder through the File System Access API, GitHub repository by `owner/repo` or URL. The GitHub account is global and its token is saved on this device (classic PAT; see Security).
+- **Active project tree** with filtering, folders, language badges and the active file.
+- **Tabs.** Single click opens a preview (italic), double click opens a permanent tab. Pin protects a tab from auto-closing. When space runs out, the oldest unpinned tabs close automatically; dirty tabs are never closed silently.
+- **Editor.** Syntax highlighting for JS/TS, HTML, CSS, Python, PHP, JSON, Markdown, YAML; CodeMirror search and completion; `Ctrl/Cmd+S`; autosave for demo, local and GitHub working copies.
+- **Prettier.** `Ctrl/Cmd+Shift+F` for JS/TS, HTML, CSS, JSON, Markdown, YAML. Plugins load lazily in a separate chunk.
+- **GitHub read/write.** Tree through the Git Trees API, files through Blobs, editable GitHub working copies, commit and push through the Git Data API.
+- **Capability Center** (`Alt+4`): Python (Pyodide, real execution), PHP/Jupyter (planned), Local agent, Remote agent, GitHub.
+
+![Capability Center](docs/screenshot-capabilities.png)
+
+- **Git panel** (`Alt+3`): per-project remote and branch, a Git-status tree with staging, `.gitignore`, commit composer, push split-button, history and diffs. Commit and Push are separate operations; pending commits survive reloads.
+- **Publish to GitHub.** Create an empty repository, add the initial commit and push without leaving the editor. Connect an existing repository the same way.
+- **Diff in the main area.** Click a changed file to compare the working copy with local `HEAD`, `origin/<branch>`, or any commit from the picker.
+
+- **Python in the browser.** Pyodide is downloaded from a CDN on demand (~7 MB), cached by the browser, and exposed as a console.
+- **Command palette** (`Ctrl/Cmd+K`): commands, project files, quick actions.
+- **PWA.** Manifest, service worker, shell cache, offline mode, install button, update notice.
+- **Panels pinned to the edges.** Every extra window opens and closes from a fixed icon on the left, right or bottom edge. Panels take no space until opened.
+- **Themes.** System (follows `prefers-color-scheme`), light or dark. The switcher is in the top-right corner; the choice is saved in `localStorage` and applied before the first paint.
+- **Languages.** System (follows the browser), English, Русский, 简体中文. The switcher is in the top-right corner; the choice is saved in `localStorage`.
+
+### Not there yet
+
+- Local/Remote agent v0: LSP, DAP, PTY, SFTP, real Python/PHP runtimes and debugging.
+- Branch switching, merge/rebase/conflict resolution, pull requests and org repository creation.
+- OAuth browser sign-in. v0.1 uses a personal access token; OAuth needs a small token-exchange service.
+- PHP and Jupyter runtimes in the browser.
+- Persistent handles for local folders across restarts (the browser does not allow this without asking again).
+- Tauri shell and one-click sidecar.
+
+## Development commands
+
+```bash
+npm ci            # install the locked dependencies
+npm run dev        # http://localhost:5173
+npm run build      # typecheck + production build
+npm run preview    # http://localhost:4173, test the PWA/SW
+npm test           # unit tests: tabs, i18n catalogs, Git commit/push/publish
+npm run typecheck
 ```
 
-## The idea
+Use `npm run build` and `npm run preview` to test PWA installation and the service worker.
 
-Daymark is a fast code editor that opens instantly. Debugging, the terminal,
-SFTP and other server-side capabilities are connected separately — only when
-you actually need them.
+Run `node website/build.mjs` to generate the project website in `website/dist`.
+
+## Keyboard shortcuts
+
+| Action | Keys |
+|---|---|
+| Git panel | `Alt + 3` |
+| Command palette | `Ctrl/Cmd + K` |
+| Save | `Ctrl/Cmd + S` |
+| Close tab | `Ctrl/Cmd + W` |
+| Pin/unpin tab | `Ctrl/Cmd + Shift + P` |
+| Format | `Ctrl/Cmd + Shift + F` |
+| Files | `Alt + 1` |
+| Search | `Alt + 2` |
+| Git | `Alt + 3` |
+| Capabilities | `Alt + 4` |
+| Console | `Alt + 5` |
+| Terminal | `Alt + 6` |
+| Problems | `Alt + 7` |
+| Run | `Alt + 8` |
+| Outline | `Alt + 0` |
+| About | `Alt + 9` |
+
+## Git workflow
+
+Open the Git panel with `Alt+3`.
+
+1. **Connect GitHub.** Click the account bubble and paste a classic PAT, or use **Create a token on GitHub**. The token is validated with `/user` and stored on this device so the next session starts signed in.
+2. **Set the remote.** For an existing project use the repo chip → **Connect existing**, or **Publish to GitHub** to create an empty repository. The remote is a project parameter: the current URL and branch are always visible in the panel.
+3. **Review changes.** The Git-status tree groups staged, unstaged and ignored files. Click a file to open a diff in the main area; switch the comparison base to `HEAD`, `origin/<branch>` or any commit. Checkboxes stage one file; **Stage all** stages the rest. The `.gitignore` menu creates a template, opens it, or applies its rules to the current staging set.
+4. **Commit.** Type a message and press **Commit** (or `Ctrl/Cmd+Enter`). Commit creates `blob → tree → commit` objects on GitHub **without moving the branch**, so it is safe to create several commits and push later. Pending commits are stored in local browser metadata and survive a reload.
+5. **Push.** When commits are pending, the split **Push** button becomes primary. Its chevron lists the commits waiting to be published; pushing moves `origin/<branch>` to the latest one. If the remote moved in the meantime, the push is rejected instead of force-updated. A repository with no commits is bootstrapped first through the Contents API; Daymark then replaces the temporary `.gitkeep` commit with the real root commit using one force update. The temporary commit is not left in the branch history.
+
+![Git panel with a pending commit](docs/screenshot-git.png)
+
+![Diff in the main editor area](docs/screenshot-git-diff.png)
+
+GitHub projects are editable immediately: edits are kept in a browser working-copy overlay and committed through the same panel. The remote stays untouched until Push.
+
+## Architecture
+
+```text
+Daymark Core (static PWA)
+  shell + CodeMirror 6 + tree + tabs + command palette + i18n
+  workspace: OPFS / File System Access / GitHub REST
+  format: Prettier (lazy)
+        │
+  GitController
+    ├─ status: local files vs HEAD tree (Git blob SHA-1)
+    ├─ commit: GitHub blobs/tree/commit (branch ref untouched)
+    ├─ push: PATCH refs/heads/<branch>
+    └─ diff: HEAD / origin / any commit
+        │
+  CapabilityManager
+    ├─ BrowserCapability: Pyodide, php-wasm, Jupyter (on demand)
+    ├─ AgentCapability: local/remote FastAPI agent (next step)
+    └─ Integration: GitHub REST
+```
+
+- The core never waits for a heavy capability: Pyodide and Prettier are dynamic chunks. Git objects are created only on Commit/Push, never during startup.
+- The `⚡` button in the right rail opens the Capability Center; cards show status, size, progress and actions.
+- The Python runtime is loaded from `pyodide/v314.0.8` and runs on the page thread in v0.1 (a dedicated Worker/origin is planned).
+- The service worker caches only the public shell and static assets; GitHub API and private data are never cached.
+- The design is an original theme with its own palette and icons, inspired by compact desktop IDEs but not copying JetBrains.
+
+## Internationalization
+
+The interface ships with **English**, **Russian** and **Simplified Chinese**. The selected language is stored under `daymark.locale`; the default “System” mode follows the browser language (`zh*` → `zh-CN`, `ru*` → `ru`, otherwise `en`). Language changes apply immediately without reloading the editor.
+
+![Simplified Chinese interface](docs/screenshot-zh.png)
+
+![Russian interface](docs/screenshot-ru.png)
+
+Adding a language is intentionally mechanical:
+
+1. Copy `src/i18n/en.ts` to `src/i18n/<tag>.ts`, rename the export, and translate the values. Keep placeholders such as `{file}`, `{count}`, `{line}` and `{col}` exactly as they are.
+2. Add the locale to `Locale`/`LanguageMode`, the `catalogs` map, `LOCALE_LABELS` and `LOCALE_SHORT` in `src/i18n/index.ts`.
+3. Add the language to `detectLocale()` if it needs a special browser mapping, to the language menu in `src/app.ts`, and to `src/editor/phrases.ts` for CodeMirror's built-in search/fold labels.
+4. Run `npm test`. The catalog parity test fails if any locale is missing a key or has an extra one.
+
+CJK fallbacks are deliberately placed after the system UI fonts, so Cyrillic and Latin use the platform font while Chinese still falls back to PingFang/YaHei/Noto. Russian uppercase labels use slightly tighter tracking than the Latin/CJK versions.
+
+`src/i18n/en.ts` is the source catalog and the type source (`Catalog`); TypeScript also prevents a locale from silently missing a key at compile time. Use the `t('key', params)` helper from `src/i18n/index.ts` everywhere in the UI; no user-facing strings belong in components. CodeMirror's own dialogs are localized through the phrase map in `src/editor/phrases.ts`.
+
+## Performance budget
+
+- JS core: ~202 KB gzip (main chunk); CSS: ~11 KB gzip.
+- Prettier and language packs are separate lazy chunks, never on the first screen.
+- Local production preview: ~0.2 s to the first tabs; on 4G it depends on the network and CDN.
+- Rule: nothing heavy in the critical path; capabilities only after a user action.
+
+## Roadmap
+
+1. **Agent v0.** Python/FastAPI + WebSocket, `uvx daymark-agent`, FS/run/LSP; connected from the Capability Center.
+2. **DAP + PTY + SFTP.** debugpy/xdebug, terminal, server uploads.
+3. **Git depth.** Branch switching, fetch/merge/rebase, conflict UI, pull requests, org repositories.
+4. **PHP/Jupyter.** php-wasm and a cell-based notebook.
+5. **Tauri.** A sidecar started on demand for one-click power and offline work.
+
+[Git panel UX and architecture](docs/git-ux.md)
+
+## Security
+
+- The GitHub PAT is stored in `localStorage` on this device by explicit choice, so the account survives reloads. Anyone with access to this browser profile can use it; the account dialog has **Forget token**, and tokens can be revoked on GitHub at any time.
+- The token is never sent anywhere except `api.github.com`; it is not put in URLs or cached by the service worker.
+- Normal pushes only touch the selected branch and are fast-forward only. The single exception is the one-time bootstrap of a repository with no commits: Daymark verifies that the temporary tree contains only `.gitkeep`, then force-replaces it with the real root commit.
+- User Python code in v0.1 runs in the page context. Do not run untrusted code; a dedicated worker/origin comes next.
+- The service worker never caches API responses or private data.
+
+## Credits
+
+CodeMirror 6, Prettier, Pyodide, Vite. The design system and icons are original to Daymark.

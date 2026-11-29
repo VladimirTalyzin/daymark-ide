@@ -1,0 +1,105 @@
+import type { EditorState } from '@codemirror/state';
+
+export type ProjectKind = 'demo' | 'local' | 'github';
+export type PanelId =
+  | 'files' | 'search' | 'git'
+  | 'capabilities' | 'outline' | 'info'
+  | 'console' | 'terminal' | 'problems' | 'run';
+
+export type CapabilityStatus = 'idle' | 'downloading' | 'starting' | 'ready' | 'error' | 'planned' | 'unsupported';
+
+export interface FileNode {
+  name: string;
+  path: string;
+  kind: 'file' | 'dir';
+  children?: FileNode[];
+  size?: number;
+}
+
+export interface ProjectMeta {
+  id: string;
+  name: string;
+  kind: ProjectKind;
+  branch?: string;
+  description?: string;
+  color?: string;
+  owner?: string;
+  repo?: string;
+  lastOpened?: number;
+}
+
+export interface ProjectSource extends ProjectMeta {
+  tree: FileNode;
+  files: string[];
+  readFile(path: string): Promise<string>;
+  writeFile?(path: string, content: string): Promise<void>;
+  createFile?(path: string, content: string): Promise<void>;
+  /** Paths changed in a local working-copy overlay (GitHub projects). */
+  modifiedPaths?(): Set<string>;
+  readOnly?: boolean;
+}
+
+export interface Tab {
+  path: string;
+  name: string;
+  pinned: boolean;
+  preview: boolean;
+  dirty: boolean;
+  lastActive: number;
+  state?: EditorState;
+  scrollTop: number;
+}
+
+export interface Capability {
+  id: string;
+  name: string;
+  description: string;
+  kind: 'browser' | 'agent' | 'integration';
+  sizeLabel: string;
+  icon: string;
+  status: CapabilityStatus;
+  progress: number;
+  detail?: string;
+  action?: string;
+  planned?: boolean;
+}
+
+export interface OutlineItem {
+  label: string;
+  kind: string;
+  line: number;
+  level: number;
+}
+
+export interface AppState {
+  project: ProjectSource | null;
+  loadingProject: boolean;
+  leftPanel: PanelId | null;
+  rightPanel: PanelId | null;
+  bottomPanel: PanelId | null;
+  projectMenuOpen: boolean;
+  paletteOpen: boolean;
+  online: boolean;
+  installAvailable: boolean;
+  updateAvailable: boolean;
+  status: string;
+  statusKind: 'info' | 'success' | 'error';
+  searchQuery: string;
+  treeExpanded: Set<string>;
+  activePath: string | null;
+  capabilities: Capability[];
+  consoleLines: { text: string; kind: 'out' | 'err' | 'in' | 'sys' }[];
+  pythonReady: boolean;
+  pythonBusy: boolean;
+  cursor: { line: number; col: number };
+  selection: number;
+  language: string;
+  indent: string;
+}
+
+export interface ToastMessage {
+  id: number;
+  text: string;
+  kind: 'info' | 'success' | 'error';
+  action?: { label: string; run: () => void };
+}

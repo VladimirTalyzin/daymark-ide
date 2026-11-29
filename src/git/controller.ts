@@ -1,0 +1,610 @@
+import ignore from 'ignore';
+import type { ProjectSource } from '../types';
+import { isProbablyText } from '../projects';
+import { t } from '../i18n';
+import { GitHubClient, GitHubError, type GitHubCommit, type GitHubRepo, type GitHubUser, type GitHubTreeEntry } from './github';
+import {
+  loadPending, loadRemote, loadStaged, savePending, saveRemote, saveStaged,
+  type PendingCommit, type RemoteConfig,
+} from './storage';
+import { gitBlobSha, parseRepoInput, shortSha } from './utils';
+
+export type GitFileStatus = 'added' | 'modified' | 'deleted' | 'ignored';
+
+export interface GitFile {
+  path: string;
+  status: GitFileStatus;
+  staged: boolean;
+}
+
+export const GITIGNORE_TEMPLATES: Record<'node' | 'python' | 'php' | 'generic', string> = {
+  node: [
+    'node_modules/',
+    'dist/',
+    'build/',
+    '.vite/',
+    '.cache/',
+    '.npm-cache/',
+    'coverage/',
+    '.DS_Store',
+    '*.log',
+    '.env',
+    '.env.*',
+    '!.env.example',
+  ].join('\n') + '\n',
+  python: [
+    '__pycache__/',
+    '*.py[cod]',
+    '*.egg-info/',
+    '.venv/',
+    'venv/',
+    '.pytest_cache/',
+    '.mypy_cache/',
+    '.ruff_cache/',
+    'dist/',
+    'build/',
+    '.env',
+    '.DS_Store',
+  ].join('\n') + '\n',
+  php: [
+    'vendor/',
+    '.phpunit.cache/',
+    'var/cache/',
+    'var/log/',
+    'public/build/',
+    '.env',
+    '.env.local',
+    '.DS_Store',
+  ].join('\n') + '\n',
+  generic: [
+    '.DS_Store',
+    'Thumbs.db',
+    '*.log',
+    '*.tmp',
+    '.env',
+    '.env.*',
+    '!.env.example',
+  ].join('\n') + '\n',
+};
+
+export class GitController {
+  readonly client: GitHubClient;
+  remote: RemoteConfig | null = null;
+  repo: GitHubRepo | null = null;
+  remoteHeadSha: string | undefined;
+  headSha: string | undefined;
+  headTreeSha: string | undefined;
+  remoteTreeSha: string | undefined;
+  files: GitFile[] = [];
+  pending: PendingCommit[] = [];
+  commits: GitHubCommit[] = [];
+  user: GitHubUser | null = null;
+  loaded = false;
+  private staged = new Set<string>();
+  private ignored = new Set<string>();
+  private baseTrees = new Map<string, Map<string, string>>();
+  private matcher: ReturnType<typeof ignore> | null = null;
+
+  constructor(
+    readonly project: ProjectSource,
+    readonly token?: string,
+    private readonly onProgress?: (message: string) => void,
+  ) {
+    this.client = new GitHubClient(token);
+  }
+
+  get hasRemote(): boolean {
+    return Boolean(this.remote);
+  }
+
+  get branch(): string {
+    return this.remote?.branch || this.project.branch || 'main';
+  }
+
+  get ahead(): number {
+    return this.pending.length;
+  }
+
+  get stagedPaths(): string[] {
+    return [...this.staged];
+  }
+
+  get stagedCount(): number {
+    return this.files.filter((file) => this.staged.has(file.path) && file.status !== 'ignored').length;
+  }
+
+  get dirtyCount(): number {
+    return this.files.filter((file) => file.status !== 'ignored').length;
+  }
+
+  get canPush(): boolean {
+    return Boolean(this.remote && this.pending.length && this.token);
+  }
+
+  get canCommit(): boolean {
+    return Boolean(this.remote && this.token && this.stagedCount);
+  }
+
+  getAccount(): GitHubUser | null {
+    return this.user;
+  }
+
+  async load(): Promise<void> {
+    this.remote = this.resolveRemote();
+    this.loaded = false;
+    this.baseTrees.clear();
+    if (!this.remote) {
+      this.files = [];
+      this.pending = [];
+      this.staged.clear();
+      this.loaded = true;
+      return;
+    }
+    this.repo = await this.client.getRepo(this.remote.owner, this.remote.repo);
+    const branch = this.remote.branch || this.repo.default_branch || 'main';
+    this.remote = { ...this.remote, branch };
+    saveRemote(this.project.id, this.remote);
+    this.pending = loadPending(this.remote.owner, this.remote.repo, branch);
+    this.staged = new Set(loadStaged(this.remote.owner, this.remote.repo, branch));
+    await this.fetchRemoteHead();
+    if (this.pending.length) {
+      const last = this.pending[this.pending.length - 1];
+      this.headSha = last.sha;
+      this.headTreeSha = last.treeSha;
+    } else {
+      this.headSha = this.remoteHeadSha;
+      this.headTreeSha = this.remoteTreeSha;
+    }
+    if (this.token) {
+      this.user = await this.client.getUser().catch(() => null);
+    }
+    await this.refreshStatus();
+    this.loaded = true;
+  }
+
+  async refresh(): Promise<void> {
+    if (!this.remote) return;
+    await this.fetchRemoteHead();
+    if (!this.pending.length) {
+      this.headSha = this.remoteHeadSha;
+      this.headTreeSha = this.remoteTreeSha;
+    }
+    await this.refreshStatus();
+  }
+
+  async refreshStatus(): Promise<void> {
+    if (!this.remote) {
+      this.files = [];
+      return;
+    }
+    this.baseTrees.clear();
+    this.matcher = await this.readIgnore();
+    const base = await this.treeForBase(this.headTreeSha, false);
+    const changed: GitFile[] = [];
+    const changedPaths = this.project.modifiedPaths?.();
+    const allPaths = [...this.project.files].sort();
+    this.ignored = this.matcher
+      ? new Set(allPaths.filter((path) => path !== '.gitignore' && this.matcher?.ignores(path)))
+      : new Set();
+
+    for (const path of allPaths) {
+      const ignored = this.isIgnored(path);
+      const baseSha = base.get(path);
+      let status: GitFileStatus | null = null;
+      if (ignored) {
+        status = 'ignored';
+      } else if (!baseSha) {
+        status = 'added';
+      } else if (changedPaths && !changedPaths.has(path)) {
+        status = null;
+      } else {
+        try {
+          const content = await this.project.readFile(path);
+          const sha = await gitBlobSha(content);
+          status = sha === baseSha ? null : 'modified';
+        } catch {
+          status = 'deleted';
+        }
+      }
+      if (status) changed.push({ path, status, staged: this.staged.has(path) && status !== 'ignored' });
+    }
+
+    // Files that exist in the base tree but no longer exist locally are deletions.
+    if (!changedPaths) {
+      for (const path of base.keys()) {
+        if (allPaths.includes(path) || !isProbablyText(path)) continue;
+        if (this.isIgnored(path)) continue;
+        changed.push({ path, status: 'deleted', staged: this.staged.has(path) });
+      }
+    }
+
+    changed.sort((a, b) => a.path.localeCompare(b.path));
+    this.files = changed;
+    const valid = new Set(changed.filter((file) => file.status !== 'ignored').map((file) => file.path));
+    this.staged = new Set([...this.staged].filter((path) => valid.has(path)));
+    this.saveStaged();
+  }
+
+  private resolveRemote(): RemoteConfig | null {
+    const stored = loadRemote(this.project.id);
+    if (stored) return stored;
+    if (this.project.kind === 'github' && this.project.owner && this.project.repo) {
+      return { owner: this.project.owner, repo: this.project.repo, branch: this.project.branch || 'main' };
+    }
+    return null;
+  }
+
+  private async fetchRemoteHead(): Promise<void> {
+    if (!this.remote) return;
+    let branch = await this.client.getBranch(this.remote.owner, this.remote.repo, this.remote.branch);
+    if (!branch && this.repo && this.remote.branch !== this.repo.default_branch) {
+      this.remote.branch = this.repo.default_branch;
+      saveRemote(this.project.id, this.remote);
+      branch = await this.client.getBranch(this.remote.owner, this.remote.repo, this.remote.branch);
+    }
+    if (!branch) {
+      this.remoteHeadSha = undefined;
+      this.remoteTreeSha = undefined;
+      return;
+    }
+    this.remoteHeadSha = branch.commit.sha;
+    const commit = await this.client.getCommit(this.remote.owner, this.remote.repo, branch.commit.sha);
+    this.remoteTreeSha = commit.tree?.sha;
+  }
+
+  private async readIgnore(): Promise<ReturnType<typeof ignore> | null> {
+    if (!this.project.files.includes('.gitignore')) return null;
+    try {
+      const content = await this.project.readFile('.gitignore');
+      const matcher = ignore();
+      matcher.add(content);
+      return matcher;
+    } catch {
+      return null;
+    }
+  }
+
+  private isIgnored(path: string): boolean {
+    return path !== '.gitignore' && this.ignored.has(path);
+  }
+
+  private async treeForBase(sha: string | undefined, cache = true): Promise<Map<string, string>> {
+    if (!sha) return new Map();
+    if (cache) {
+      const cached = this.baseTrees.get(sha);
+      if (cached) return cached;
+    }
+    const tree = await this.client.getTree(this.remote!.owner, this.remote!.repo, sha);
+    const map = new Map<string, string>();
+    for (const entry of tree) {
+      if (entry.type === 'blob') map.set(entry.path, entry.sha);
+    }
+    if (cache) this.baseTrees.set(sha, map);
+    return map;
+  }
+
+  stage(path: string): void {
+    const file = this.files.find((item) => item.path === path);
+    if (!file || file.status === 'ignored') return;
+    this.staged.add(path);
+    file.staged = true;
+    this.saveStaged();
+  }
+
+  unstage(path: string): void {
+    this.staged.delete(path);
+    const file = this.files.find((item) => item.path === path);
+    if (file) file.staged = false;
+    this.saveStaged();
+  }
+
+  stageAll(): number {
+    let count = 0;
+    for (const file of this.files) {
+      if (file.status === 'ignored' || this.staged.has(file.path)) continue;
+      this.staged.add(file.path);
+      file.staged = true;
+      count++;
+    }
+    this.saveStaged();
+    return count;
+  }
+
+  unstageAll(): number {
+    const count = this.staged.size;
+    this.staged.clear();
+    for (const file of this.files) file.staged = false;
+    this.saveStaged();
+    return count;
+  }
+
+  async applyIgnore(): Promise<number> {
+    this.matcher = await this.readIgnore();
+    if (!this.matcher) return 0;
+    let count = 0;
+    for (const path of [...this.staged]) {
+      if (path !== '.gitignore' && this.matcher.ignores(path)) {
+        this.staged.delete(path);
+        count++;
+      }
+    }
+    this.saveStaged();
+    await this.refreshStatus();
+    return count;
+  }
+
+  async createGitignore(template: keyof typeof GITIGNORE_TEMPLATES): Promise<boolean> {
+    if (this.project.files.includes('.gitignore')) return false;
+    if (!this.project.createFile) throw new Error(t('git.error.createFile'));
+    await this.project.createFile('.gitignore', GITIGNORE_TEMPLATES[template]);
+    await this.refreshStatus();
+    this.stage('.gitignore');
+    return true;
+  }
+
+  async ignoreFile(path: string): Promise<void> {
+    let content = '';
+    if (this.project.files.includes('.gitignore')) {
+      content = await this.project.readFile('.gitignore').catch(() => '');
+    }
+    const pattern = `/${path}`;
+    if (!content.split(/\r?\n/).includes(pattern)) {
+      const next = `${content.replace(/\s*$/, '')}${content.trim() ? '\n' : ''}${pattern}\n`;
+      if (this.project.files.includes('.gitignore') && this.project.writeFile) {
+        await this.project.writeFile('.gitignore', next);
+      } else if (this.project.createFile) {
+        await this.project.createFile('.gitignore', next);
+      }
+    }
+    await this.refreshStatus();
+    this.stage('.gitignore');
+  }
+
+  async getDiff(path: string, base: 'head' | 'remote' | string): Promise<{ original: string; modified: string }> {
+    if (!this.remote) throw new Error(t('git.noRemoteCommit'));
+    const working = this.project.files.includes(path) ? await this.project.readFile(path) : '';
+    const tree = await this.treeForBase(
+      base === 'head' ? this.headTreeSha : base === 'remote' ? this.remoteTreeSha : base,
+    );
+    const sha = tree.get(path);
+    const original = sha ? await this.client.getBlobText(this.remote.owner, this.remote.repo, sha) : '';
+    return { original, modified: working };
+  }
+
+  async loadCommits(): Promise<GitHubCommit[]> {
+    if (!this.remote) {
+      this.commits = [];
+      return [];
+    }
+    this.commits = await this.client.listCommits(this.remote.owner, this.remote.repo, this.branch);
+    return this.commits;
+  }
+
+  async commit(message: string): Promise<PendingCommit> {
+    if (!this.remote) throw new Error(t('git.noRemoteCommit'));
+    if (!this.token) throw new Error(t('git.connectToCommit'));
+    const text = message.trim();
+    if (!text) throw new Error(t('git.messageRequired'));
+    if (!this.stagedCount) throw new Error(t('git.stageToCommit'));
+
+    // Git Data endpoints return 409 on a repository that has never had a commit.
+    // The Contents API can create that first commit; afterwards a root commit can
+    // replace it (force) while keeping the visible history to a single commit.
+    let rootCommit = false;
+    if (!this.remoteHeadSha && !this.pending.length) {
+      // Re-check right before initializing: another client may have pushed.
+      await this.fetchRemoteHead();
+      if (this.remoteHeadSha) {
+        this.headSha = this.remoteHeadSha;
+        this.headTreeSha = this.remoteTreeSha;
+        await this.refreshStatus();
+      } else {
+        await this.initializeEmptyRepository();
+        rootCommit = true;
+      }
+    }
+
+    const stagedFiles = this.files.filter((file) => this.staged.has(file.path) && file.status !== 'ignored');
+    if (!stagedFiles.length) throw new Error(t('git.stageToCommit'));
+
+    const user = this.user ?? await this.client.getUser();
+    this.user = user;
+    const author = {
+      name: user.name || user.login,
+      email: user.email || `${user.login}@users.noreply.github.com`,
+      date: new Date().toISOString(),
+    };
+    const entries: { path: string; mode: '100644'; type: 'blob'; sha: string | null }[] = [];
+    for (let index = 0; index < stagedFiles.length; index++) {
+      const file = stagedFiles[index];
+      this.onProgress?.(t('git.progress.upload', { done: index + 1, total: stagedFiles.length, path: file.path }));
+      if (file.status === 'deleted' || !this.project.files.includes(file.path)) {
+        entries.push({ path: file.path, mode: '100644', type: 'blob', sha: null });
+        continue;
+      }
+      const content = await this.project.readFile(file.path);
+      const blobSha = await this.client.createBlob(this.remote.owner, this.remote.repo, content);
+      entries.push({ path: file.path, mode: '100644', type: 'blob', sha: blobSha });
+    }
+    this.onProgress?.(t('git.progress.tree'));
+    const treeSha = await this.client.createTree(
+      this.remote.owner,
+      this.remote.repo,
+      entries,
+      rootCommit ? undefined : this.headTreeSha,
+    );
+    this.onProgress?.(t('git.progress.commit'));
+    const commit = await this.client.createCommit(this.remote.owner, this.remote.repo, {
+      message: text,
+      tree: treeSha,
+      parents: rootCommit || !this.headSha ? [] : [this.headSha],
+      author,
+    });
+    const pending: PendingCommit = {
+      sha: commit.sha,
+      treeSha,
+      parent: rootCommit ? undefined : this.headSha,
+      message: text,
+      createdAt: Date.now(),
+      files: stagedFiles.map((file) => ({ path: file.path, status: file.status === 'ignored' ? 'modified' : file.status })),
+      ...(rootCommit ? { force: true } : {}),
+    };
+    this.pending = [...this.pending, pending];
+    this.headSha = commit.sha;
+    this.headTreeSha = treeSha;
+    this.staged.clear();
+    this.savePending();
+    this.baseTrees.clear();
+    await this.refreshStatus();
+    return pending;
+  }
+
+  async push(): Promise<PendingCommit> {
+    if (!this.remote) throw new Error(t('git.noRemoteCommit'));
+    if (!this.token) throw new Error(t('git.connectToCommit'));
+    const latest = this.pending[this.pending.length - 1];
+    if (!latest) throw new Error(t('git.nothingToPush'));
+    this.onProgress?.(t('git.progress.push', { repo: `${this.remote.owner}/${this.remote.repo}` }));
+    if (latest.force && this.remoteHeadSha) {
+      try {
+        await this.client.updateRef(this.remote.owner, this.remote.repo, this.remote.branch, latest.sha, true);
+      } catch (error) {
+        if (!(error instanceof GitHubError) || error.kind !== 'conflict') throw error;
+        // Branch protection may reject a force update. Keep the same tree but
+        // attach it to the bootstrap commit so a normal fast-forward can land.
+        const user = this.user ?? await this.client.getUser();
+        this.user = user;
+        const fallback = await this.client.createCommit(this.remote.owner, this.remote.repo, {
+          message: latest.message,
+          tree: latest.treeSha,
+          parents: [this.remoteHeadSha],
+          author: {
+            name: user.name || user.login,
+            email: user.email || `${user.login}@users.noreply.github.com`,
+            date: new Date().toISOString(),
+          },
+        });
+        latest.sha = fallback.sha;
+        latest.parent = this.remoteHeadSha;
+        latest.force = false;
+        this.savePending();
+        await this.client.updateRef(this.remote.owner, this.remote.repo, this.remote.branch, latest.sha);
+      }
+    } else if (this.remoteHeadSha) {
+      await this.client.updateRef(this.remote.owner, this.remote.repo, this.remote.branch, latest.sha);
+    } else {
+      await this.client.createRef(this.remote.owner, this.remote.repo, this.remote.branch, latest.sha);
+    }
+    this.remoteHeadSha = latest.sha;
+    this.remoteTreeSha = latest.treeSha;
+    this.headSha = latest.sha;
+    this.headTreeSha = latest.treeSha;
+    this.pending = [];
+    this.savePending();
+    this.baseTrees.clear();
+    await this.refreshStatus();
+    return latest;
+  }
+
+  private async initializeEmptyRepository(): Promise<void> {
+    if (!this.remote) throw new Error(t('git.noRemoteCommit'));
+    this.onProgress?.(t('git.progress.init'));
+    const result = await this.client.putFile(
+      this.remote.owner,
+      this.remote.repo,
+      '.gitkeep',
+      t('git.initializeRepository'),
+      '\n',
+      this.remote.branch,
+    );
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await this.fetchRemoteHead();
+      if (this.remoteHeadSha) break;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    if (!this.remoteHeadSha || this.remoteHeadSha !== result.commit.sha) {
+      throw new GitHubError('Repository changed while it was being initialized', 409, 'conflict');
+    }
+    const bootstrapTree = await this.client.getTree(this.remote.owner, this.remote.repo, this.remoteTreeSha!);
+    if (bootstrapTree.some((entry) => entry.type === 'blob' && entry.path !== '.gitkeep')) {
+      throw new GitHubError('Repository is no longer empty', 409, 'conflict');
+    }
+    this.headSha = this.remoteHeadSha;
+    this.headTreeSha = this.remoteTreeSha;
+    await this.refreshStatus();
+  }
+
+  async connectRemote(input: string, branch?: string): Promise<void> {
+    let parsed: ReturnType<typeof parseRepoInput>;
+    try {
+      parsed = parseRepoInput(input);
+    } catch {
+      throw new Error(t('git.error.repoInvalid'));
+    }
+    this.remote = { owner: parsed.owner, repo: parsed.repo, branch: branch || parsed.branch || '' };
+    saveRemote(this.project.id, this.remote);
+    await this.load();
+  }
+
+  async publishNew(input: { name: string; description?: string; private: boolean; branch?: string; message?: string }): Promise<{ owner: string; repo: string; branch: string }> {
+    if (!this.token) throw new Error(t('git.connectToCommit'));
+    this.onProgress?.(t('git.progress.repo'));
+    const repo = await this.client.createRepo({
+      name: input.name,
+      description: input.description,
+      private: input.private,
+    });
+    this.remote = {
+      owner: repo.owner.login,
+      repo: repo.name,
+      branch: input.branch || repo.default_branch || 'main',
+    };
+    saveRemote(this.project.id, this.remote);
+    this.onProgress?.(t('git.progress.prepare'));
+    await this.load();
+    this.stageAll();
+    if (this.stagedCount) {
+      await this.commit(input.message || 'Initial commit');
+      await this.push();
+    }
+    return { ...this.remote };
+  }
+
+  private savePending(): void {
+    if (!this.remote) return;
+    savePending(this.remote.owner, this.remote.repo, this.remote.branch, this.pending);
+  }
+
+  private saveStaged(): void {
+    if (!this.remote) return;
+    saveStaged(this.remote.owner, this.remote.repo, this.remote.branch, this.staged);
+  }
+
+  summary(): string {
+    if (!this.remote) return 'No remote';
+    return `${this.remote.owner}/${this.remote.repo} · ${this.branch} · ↑${this.pending.length}`;
+  }
+
+  describePending(commit: PendingCommit): string {
+    return `${shortSha(commit.sha)} ${commit.message.split('\n')[0]}`;
+  }
+
+  errorMessage(error: unknown): string {
+    if (error instanceof GitHubError) {
+      if (error.kind === 'auth') return t('git.error.auth');
+      if (error.kind === 'not-found') return t('git.error.notFound');
+      if (error.kind === 'rate-limit') return t('git.error.rateLimit');
+      if (error.kind === 'conflict') {
+        if (/empty/i.test(error.message)) return t('git.error.emptyRepo');
+        if (/fast.?forward/i.test(error.message)) return t('git.error.conflict');
+        if (/already exists|reference/i.test(error.message)) return t('git.error.refExists');
+        return error.message;
+      }
+      if (error.kind === 'network') return t('git.error.network');
+      return error.message;
+    }
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
+export type { GitHubCommit, GitHubRepo, GitHubTreeEntry, GitHubUser, PendingCommit };

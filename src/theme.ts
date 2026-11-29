@@ -1,28 +1,57 @@
-export interface Theme {
-  id: string;
-  accent: string;
-  background: string;
-  surface: string;
-  text: string;
+export type ThemeMode = 'system' | 'light' | 'dark';
+export type ResolvedTheme = 'light' | 'dark';
+
+const STORAGE_KEY = 'daymark.theme';
+
+function validMode(value: string | null): ThemeMode {
+  return value === 'light' || value === 'dark' ? value : 'system';
 }
 
-const themes: Record<string, Theme> = {
-  'daymark-dark': {
-    id: 'daymark-dark',
-    accent: '#5eead4',
-    background: '#0f1115',
-    surface: '#151922',
-    text: '#d5dbe6',
-  },
-  'daymark-light': {
-    id: 'daymark-light',
-    accent: '#0f766e',
-    background: '#f6f8fb',
-    surface: '#ffffff',
-    text: '#18202c',
-  },
-};
+export function readStoredMode(): ThemeMode {
+  try { return validMode(localStorage.getItem(STORAGE_KEY)); } catch { return 'system'; }
+}
 
-export function createTheme(id: string): Theme {
-  return themes[id] ?? themes['daymark-dark'];
+export function systemTheme(): ResolvedTheme {
+  return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+
+export class ThemeController {
+  mode: ThemeMode;
+  private readonly media = window.matchMedia?.('(prefers-color-scheme: dark)');
+
+  constructor(private readonly onChange: () => void) {
+    this.mode = readStoredMode();
+    this.apply();
+    this.media?.addEventListener('change', this.handleSystemChange);
+  }
+
+  get resolved(): ResolvedTheme {
+    return this.mode === 'system' ? (this.media?.matches ? 'dark' : 'light') : this.mode;
+  }
+
+  setMode(mode: ThemeMode): void {
+    this.mode = mode;
+    try { localStorage.setItem(STORAGE_KEY, mode); } catch { /* storage can be disabled */ }
+    this.apply();
+    this.onChange();
+  }
+
+  dispose(): void {
+    this.media?.removeEventListener('change', this.handleSystemChange);
+  }
+
+  private readonly handleSystemChange = (): void => {
+    if (this.mode !== 'system') return;
+    this.apply();
+    this.onChange();
+  };
+
+  private apply(): void {
+    const theme = this.resolved;
+    document.documentElement.dataset.theme = theme;
+    document.documentElement.dataset.themeMode = this.mode;
+    document.documentElement.style.colorScheme = theme;
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', theme === 'dark' ? '#0f1115' : '#f4f6fa');
+  }
 }

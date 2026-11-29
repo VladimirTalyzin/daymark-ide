@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="description" content="Daymark IDE is a fast, free code editor for everyone. Run it locally on macOS, Windows or Linux with KDE Plasma.">
+  <title>Daymark IDE · Fast, free code editing</title>
+  <link rel="icon" href="./assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./style.css">
+  <script src="./site.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main" data-i18n="skip">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand" href="./"><img src="./assets/favicon.svg" width="34" height="34" alt="">Daymark<span> IDE</span></a>
+      <nav aria-label="Main navigation" data-label="nav">
+        <a class="nav-install" href="#install" data-i18n="navInstall">Installation</a>
+        <a class="nav-community" href="#community" data-i18n="navCommunity">Community</a>
+        <a href="https://github.com/VladimirTalyzin/daymark-ide">GitHub</a>
+      </nav>
+      <select class="language" aria-label="Language" data-label="language">
+        <option value="auto" data-i18n="auto">Auto</option>
+        <option value="en" lang="en">English</option>
+        <option value="ru" lang="ru">Русский</option>
+        <option value="zh-CN" lang="zh-CN">简体中文</option>
+      </select>
+    </div>
+  </header>
+  <main id="main">
+    <section class="hero">
+      <div class="wrap">
+        <div class="hero-copy">
+          <h1><span data-i18n="heroFirst">A fast, free IDE</span><br><em data-i18n="heroSecond">for everyone.</em></h1>
+          <p data-i18n="heroText">Edit files on your computer, work with GitHub, and run Python when you need it. Daymark IDE runs right in your browser.</p>
+          <a class="button primary" href="#install" data-i18n="heroInstall">Install locally</a>
+        </div>
+        <figure class="showcase">
+          <div class="window-bar" aria-hidden="true">
+            <span class="window-dots"><i></i><i></i><i></i></span>
+            <span>Daymark IDE</span>
+          </div>
+          <picture>
+            <source media="(prefers-color-scheme: dark)" srcset="./assets/editor-dark.png">
+            <img src="./assets/editor-light.png" width="1440" height="900"
+              alt="Daymark IDE showing a project tree, file tabs and a TypeScript file in the editor." data-alt="editorAlt">
+          </picture>
+        </figure>
+        <div class="features">
+          <section>
+            <h2 data-i18n="localTitle">Local projects</h2>
+            <p data-i18n="localText">Open a folder from your computer and edit files directly in Chrome or Edge.</p>
+          </section>
+          <section>
+            <h2 data-i18n="gitTitle">GitHub workflow</h2>
+            <p data-i18n="gitText">Review changes, stage files, commit, and push from the Git panel.</p>
+          </section>
+          <section>
+            <h2 data-i18n="pythonTitle">Python on demand</h2>
+            <p data-i18n="pythonText">Load the Python runtime when you need it and run code in the browser.</p>
+          </section>
+        </div>
+      </div>
+    </section>
+
+    <section class="installation wrap" id="install" aria-labelledby="install-title">
+      <div class="section-intro">
+        <h2 id="install-title" data-i18n="installTitle">Run Daymark locally</h2>
+        <p data-i18n="installText">Set up the editor on your computer, then install it from your browser to give Daymark its own window and app icon.</p>
+      </div>
+      <div class="setup">
+        <div class="platforms" aria-label="Operating system" data-label="platformLabel">
+          <a href="#macos" data-platform="macos">macOS</a>
+          <a href="#windows" data-platform="windows">Windows</a>
+          <a href="#linux" data-platform="linux">Linux · KDE Plasma</a>
+        </div>
+        <div class="platform-notes">
+          <section id="macos" data-panel="macos">
+            <h3>macOS</h3>
+            <p data-i18n="macSetup">Install Git and Node.js 22.12 or newer (LTS recommended). Open Terminal and run the commands below.</p>
+            <p data-i18n="macInstall">In Chrome, open the local address below. Choose ⋮ → Cast, save, and share → Install page as app. Daymark opens in its own window.</p>
+          </section>
+          <section id="windows" data-panel="windows">
+            <h3>Windows</h3>
+            <p data-i18n="winSetup">Install Git for Windows and Node.js 22.12 or newer (LTS recommended). Open a new Command Prompt (cmd) and run the commands below.</p>
+            <p data-i18n="winInstall">In Edge, open the local address below. Choose … → More tools → Apps → Install this site as an app. You can pin Daymark to the taskbar.</p>
+          </section>
+          <section id="linux" data-panel="linux">
+            <h3>Linux · KDE Plasma</h3>
+            <p data-i18n="linuxSetup">Install Git and Node.js 22.12 or newer (LTS recommended). Open Konsole and run the commands below.</p>
+            <p data-i18n="linuxInstall">In Chrome, open the local address below. Choose ⋮ → Cast, save, and share → Install page as app. You can launch Daymark from the Plasma application menu.</p>
+          </section>
+          <p class="prereqs">
+            <a href="https://git-scm.com/install" data-i18n="gitDownload">Get Git</a>
+            <a href="https://nodejs.org/en/download" data-i18n="nodeDownload">Get Node.js</a>
+          </p>
+        </div>
+        <div class="command-box">
+          <div class="command-bar">
+            <span data-i18n="commands">Setup commands</span>
+            <button class="copy" type="button" hidden data-i18n="copy">Copy</button>
+            <span class="sr-only" id="copy-status" role="status"></span>
+          </div>
+          <pre tabindex="0"><code id="commands">git clone https://github.com/VladimirTalyzin/daymark-ide.git
+cd daymark-ide
+npm ci
+npm run build
+npm run preview</code></pre>
+        </div>
+        <p class="local-address"><strong data-i18n="openAt">Open in your browser</strong> <a href="http://localhost:4173/">http://localhost:4173</a></p>
+        <p class="run-note" data-i18n="serverNote">Keep the terminal open while you use Daymark. To start it again, run npm run preview from the daymark-ide folder.</p>
+      </div>
+    </section>
+
+    <section class="community" id="community" aria-labelledby="community-title">
+      <div class="wrap community-inner">
+        <div>
+          <h2 id="community-title" data-i18n="communityTitle">Build Daymark with us</h2>
+          <p data-i18n="communityText">Contribute code, translations, or documentation. If you find a bug or have an idea, share it in GitHub Issues.</p>
+        </div>
+        <div class="community-actions">
+          <a class="button primary" href="https://github.com/VladimirTalyzin/daymark-ide" data-i18n="contribute">Contribute on GitHub</a>
+          <a class="button secondary" href="https://github.com/VladimirTalyzin/daymark-ide/issues" data-i18n="issues">GitHub Issues</a>
+        </div>
+      </div>
+    </section>
+  </main>
+  <footer class="wrap site-footer"><a class="brand" href="./"><img src="./assets/favicon.svg" width="30" height="30" alt="">Daymark<span> IDE</span></a></footer>
+</body>
+</html>

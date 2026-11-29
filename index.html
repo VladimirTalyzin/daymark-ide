@@ -3,15 +3,58 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Daymark demo</title>
-    <link rel="stylesheet" href="styles/app.css" />
+    <meta name="theme-color" content="#0f1115" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="application-name" content="Daymark IDE" />
+    <meta name="description" content="Fast, local-first code editor with GitHub and on-demand capabilities." />
+    <link rel="icon" href="/icons/favicon.svg" type="image/svg+xml" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="/icons/icon-192.png" />
+    <meta name="apple-mobile-web-app-title" content="Daymark" />
+    <title>Daymark IDE</title>
+    <script>
+      (function () {
+        try {
+          var stored = localStorage.getItem('daymark.theme');
+          var mode = stored === 'light' || stored === 'dark' ? stored : 'system';
+          var dark = mode === 'dark' || (mode === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+          var theme = dark ? 'dark' : 'light';
+          document.documentElement.dataset.theme = theme;
+          document.documentElement.dataset.themeMode = mode;
+          document.documentElement.style.colorScheme = theme;
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', dark ? '#0f1115' : '#f4f6fa');
+          var storedLocale = localStorage.getItem('daymark.locale');
+          var locale;
+          if (storedLocale === 'en' || storedLocale === 'ru' || storedLocale === 'zh-CN') {
+            locale = storedLocale;
+          } else {
+            var navLang = (navigator.languages && navigator.languages[0]) || navigator.language || 'en';
+            var lang = navLang.toLowerCase();
+            locale = lang.indexOf('zh') === 0 ? 'zh-CN' : lang.indexOf('ru') === 0 ? 'ru' : 'en';
+          }
+          document.documentElement.lang = locale;
+          document.documentElement.dataset.locale = locale;
+        } catch (error) {
+          document.documentElement.dataset.theme = 'dark';
+        }
+      })();
+    </script>
+    <style>
+      :root { --boot-bg: #0f1115; --boot-text: #d5dbe6; --boot-muted: #6b7587; --boot-accent: #5eead4; }
+      :root[data-theme="light"] { --boot-bg: #f4f6fa; --boot-text: #1f2937; --boot-muted: #64748b; --boot-accent: #0f766e; }
+      html, body { margin: 0; height: 100%; background: var(--boot-bg); color: var(--boot-text); }
+      #app { height: 100%; }
+      .boot { height: 100%; display: grid; place-items: center; font: 13px/1.5 ui-sans-serif, system-ui, sans-serif; color: var(--boot-muted); }
+      .boot span { display: inline-flex; align-items: center; gap: 10px; }
+      .boot i { width: 8px; height: 8px; border-radius: 50%; background: var(--boot-accent); box-shadow: 0 0 12px var(--boot-accent); animation: pulse 1.2s ease-in-out infinite; }
+      @keyframes pulse { 50% { opacity: .35; transform: scale(.75); } }
+    </style>
   </head>
   <body>
-    <div class="app-shell">
-      <nav class="tool-rail" aria-label="Tools"></nav>
-      <main class="editor" id="editor"></main>
-      <aside class="side-panel" id="capabilities"></aside>
-    </div>
-    <script type="module" src="src/main.ts"></script>
+    <div id="app"><div class="boot"><span><i></i>Daymark IDE</span></div></div>
+    <div id="overlay-root"></div>
+    <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

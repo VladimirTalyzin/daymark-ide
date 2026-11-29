@@ -1,37 +1,12 @@
-import { createTheme } from './theme';
-import { CapabilityRegistry } from './capability';
+import './style.css';
+import { App } from './app';
 
-type ProjectKind = 'demo' | 'local' | 'github';
+const root = document.getElementById('app');
+if (!root) throw new Error('App root not found');
+const app = new App(root);
+void app.boot();
 
-interface Project {
-  id: string;
-  name: string;
-  kind: ProjectKind;
-  branch?: string;
+declare global {
+  interface Window { daymark?: App }
 }
-
-const registry = new CapabilityRegistry();
-
-registry.register({
-  id: 'python.browser',
-  title: 'Python (browser)',
-  weight: 6.7,
-  async activate(ctx) {
-    ctx.log('Loading Pyodide…');
-    await new Promise((resolve) => setTimeout(resolve, 600));
-    ctx.log('Python is ready. Open the console.');
-  },
-});
-
-export async function openProject(project: Project): Promise<void> {
-  const theme = createTheme('daymark-dark');
-  document.documentElement.dataset.theme = theme.id;
-
-  const capabilities = await registry.listFor(project.kind);
-  console.info(`[daymark] ${project.name}: ${capabilities.length} capabilities`);
-}
-
-export function describeProject(project: Project): string {
-  const branch = project.branch ? ` (${project.branch})` : '';
-  return `${project.name}${branch} — ${project.kind}`;
-}
+window.daymark = app;
