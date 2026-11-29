@@ -67,6 +67,7 @@ This is the first working core. It already opens as a PWA, reads and writes GitH
 
 - **Backend-free core.** Vite + vanilla TypeScript + CodeMirror 6; no Express or native modules at startup.
 - **Project dropdown at the top left.** Demo project, local folder through the File System Access API, GitHub repository by `owner/repo` or URL. The GitHub account is global and its token is saved on this device (classic PAT; see Security).
+- **Restore the last project on startup.** Daymark remembers the selected GitHub branch or local folder. If the browser requires renewed access to a folder, use **Reopen project**.
 - **Active project tree** with filtering, folders, language badges and the active file.
 - **Tabs.** Single click opens a preview (italic), double click opens a permanent tab. Pin protects a tab from auto-closing. When space runs out, the oldest unpinned tabs close automatically; dirty tabs are never closed silently.
 - **Editor.** Syntax highlighting for JS/TS, HTML, CSS, Python, PHP, JSON, Markdown, YAML; CodeMirror search and completion; `Ctrl/Cmd+S`; autosave for demo, local and GitHub working copies.
@@ -93,7 +94,6 @@ This is the first working core. It already opens as a PWA, reads and writes GitH
 - Branch switching, merge/rebase/conflict resolution, pull requests and org repository creation.
 - OAuth browser sign-in. v0.1 uses a personal access token; OAuth needs a small token-exchange service.
 - PHP and Jupyter runtimes in the browser.
-- Persistent handles for local folders across restarts (the browser does not allow this without asking again).
 - Tauri shell and one-click sidecar.
 
 ## Development commands

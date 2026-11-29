@@ -151,6 +151,36 @@ export async function createLocalProject(): Promise<ProjectSource> {
     throw new Error(t('error.folderUnsupported'));
   }
   const root = await window.showDirectoryPicker({ mode: 'readwrite' });
+  const project = await indexLocalProject(root);
+  try {
+    await localFolderRequest('readwrite', (store) => store.put(root, project.id));
+  } catch { /* folder can still be used in this session */ }
+  return project;
+}
+
+async function localFolderRequest<T>(
+  mode: IDBTransactionMode,
+  run: (store: IDBObjectStore) => IDBRequest<T>,
+): Promise<T> {
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open('daymark-local-projects', 1);
+    request.onupgradeneeded = () => request.result.createObjectStore('folders');
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  try {
+    return await new Promise<T>((resolve, reject) => {
+      const transaction = db.transaction('folders', mode);
+      const request = run(transaction.objectStore('folders'));
+      transaction.oncomplete = () => resolve(request.result);
+      transaction.onabort = () => reject(transaction.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
+async function indexLocalProject(root: AnyDirHandle): Promise<ProjectSource> {
   const handles = new Map<string, AnyFileHandle>();
   const paths: string[] = [];
 
@@ -224,17 +254,17 @@ function refreshLocalProject(project: ProjectSource, paths: string[]): void {
 
 /* ── GitHub (public read, optional token in session) ───────────────── */
 
-interface GitHubOptions { token?: string }
+interface GitHubProjectLocation { owner: string; repo: string; branch?: string }
 
-export function parseGitHubInput(input: string): { owner: string; repo: string; branch?: string } {
+export function parseGitHubInput(input: string): GitHubProjectLocation {
   let value = input.trim();
   if (!value) throw new Error(t('error.repoRequired'));
-  value = value.replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '').replace(/\/+$/, '');
+  value = value.replace(/^https?:\/\/github\.com\//i, '').replace(/\/+$/, '');
   const parts = value.split('/').filter(Boolean);
   if (parts.length < 2) throw new Error(t('error.repoInvalid'));
   let branch: string | undefined;
   if (parts[2] === 'tree' && parts[3]) branch = parts.slice(3).join('/');
-  return { owner: parts[0], repo: parts[1], branch };
+  return { owner: parts[0], repo: parts[1].replace(/\.git$/i, ''), branch };
 }
 
 function githubHeaders(token?: string): HeadersInit {
@@ -256,8 +286,8 @@ async function githubError(response: Response): Promise<Error> {
   return new Error(`GitHub: ${detail}`);
 }
 
-export async function createGitHubProject(input: string, token?: string): Promise<ProjectSource> {
-  const parsed = parseGitHubInput(input);
+export async function createGitHubProject(input: string | GitHubProjectLocation, token?: string): Promise<ProjectSource> {
+  const parsed = typeof input === 'string' ? parseGitHubInput(input) : input;
   const headers = githubHeaders(token);
   const infoResponse = await fetch(`https://api.github.com/repos/${parsed.owner}/${parsed.repo}`, { headers });
   if (!infoResponse.ok) throw await githubError(infoResponse);
@@ -409,6 +439,24 @@ export class ProjectManager {
     return this.token;
   }
 
+  async restoreLast(): Promise<RecentProject | null> {
+    const item = this.recents()[0];
+    if (this.current) return null;
+    if (!item || item.kind === 'demo') {
+      this.activate(createDemoProject(), false);
+      return null;
+    }
+
+    let project: ProjectSource | null = null;
+    try {
+      project = await this.loadRecentProject(item, false);
+    } catch { /* keep the selection available to reopen */ }
+    if (this.current) return null;
+    if (!project) return item;
+    this.activate(project, false);
+    return null;
+  }
+
   async openDemo(): Promise<ProjectSource> {
     const project = createDemoProject();
     this.activate(project);
@@ -428,22 +476,44 @@ export class ProjectManager {
     return project;
   }
 
-  async openRecent(item: RecentProject): Promise<ProjectSource> {
+  async openRecent(item: ProjectMeta): Promise<ProjectSource> {
     if (item.kind === 'demo') return this.openDemo();
-    if (item.kind === 'github' && item.owner && item.repo) {
-      return this.openGitHub(`${item.owner}/${item.repo}`);
-    }
-    return this.openLocal();
+    const project = await this.loadRecentProject(item, true);
+    if (!project) return this.openLocal();
+    this.activate(project);
+    return project;
   }
 
-  private activate(project: ProjectSource): void {
+  private async loadRecentProject(item: ProjectMeta, requestAccess: boolean): Promise<ProjectSource | null> {
+    if (item.kind === 'github') {
+      if (!item.owner || !item.repo) throw new Error(t('error.repoInvalid'));
+      return createGitHubProject({ owner: item.owner, repo: item.repo, branch: item.branch }, this.token);
+    }
+
+    let root: AnyDirHandle | undefined;
+    try {
+      root = await localFolderRequest<AnyDirHandle | undefined>('readonly', (store) => store.get(item.id));
+    } catch { /* the folder can be picked again */ }
+    if (!root) return null;
+    const options = { mode: 'readwrite' };
+    const permission = requestAccess
+      ? await root.requestPermission?.(options)
+      : await root.queryPermission?.(options);
+    if (permission && permission !== 'granted') {
+      if (requestAccess) throw new Error(t('error.writeDenied'));
+      return null;
+    }
+    return indexLocalProject(root);
+  }
+
+  private activate(project: ProjectSource, remember = true): void {
     this.current = project;
-    saveRecent(project);
+    if (remember) saveRecent(project);
     this.onChange(project);
   }
 }
 
-export function recentSubtitle(item: RecentProject): string {
+export function recentSubtitle(item: ProjectMeta): string {
   if (item.kind === 'demo') return t('projects.recentDemo');
   if (item.kind === 'github') return t('projects.recentGithub', { branch: item.branch || 'main' });
   return t('projects.recentLocal');

@@ -117,6 +117,8 @@ export const en = {
   "welcome.emptyTitle": "Code without the noise",
   "welcome.readyText": "“{project}” is open. Pick a file on the left or start from the command palette.",
   "welcome.emptyText": "A fast editor that opens instantly. Heavy capabilities are enabled on demand.",
+  "welcome.reopenText": "Daymark couldn’t reopen “{project}” automatically.",
+  "welcome.reopen": "Reopen project",
   "welcome.github": "GitHub repository",
   "welcome.githubNote": "Public read, no install",
   "welcome.folder": "Local folder",

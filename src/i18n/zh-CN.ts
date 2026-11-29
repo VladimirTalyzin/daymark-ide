@@ -119,6 +119,8 @@ export const zhCN: Catalog = {
   "welcome.emptyTitle": "专注写代码",
   "welcome.readyText": "“{project}” 已打开。从左侧选择文件，或使用命令面板开始。",
   "welcome.emptyText": "快速启动的编辑器。重型功能按需启用。",
+  "welcome.reopenText": "Daymark 无法自动重新打开“{project}”。",
+  "welcome.reopen": "重新打开项目",
   "welcome.github": "GitHub 仓库",
   "welcome.githubNote": "公开读取，无需安装",
   "welcome.folder": "本地文件夹",

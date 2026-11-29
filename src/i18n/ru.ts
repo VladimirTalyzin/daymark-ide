@@ -119,6 +119,8 @@ export const ru: Catalog = {
   "welcome.emptyTitle": "Код без лишнего",
   "welcome.readyText": "Проект «{project}» открыт. Выберите файл слева или начните с палитры команд.",
   "welcome.emptyText": "Быстрый редактор, который открывается мгновенно. Тяжёлые возможности подключаются по кнопке.",
+  "welcome.reopenText": "Не удалось автоматически открыть проект «{project}».",
+  "welcome.reopen": "Открыть проект снова",
   "welcome.github": "GitHub-репозиторий",
   "welcome.githubNote": "Публичное чтение без установки",
   "welcome.folder": "Локальная папка",

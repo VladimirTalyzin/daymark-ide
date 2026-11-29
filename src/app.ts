@@ -1,6 +1,6 @@
 import { h, clear, escapeHtml, basename, dirname, extname, languageLabel, iconBadge, timeAgo, debounce } from './dom';
 import { icon, brandMark } from './icons';
-import { ProjectManager, buildTree, projectInitial, recentSubtitle } from './projects';
+import { ProjectManager, buildTree, projectInitial, recentSubtitle, type RecentProject } from './projects';
 import { TabManager } from './tabs';
 import { EditorHost } from './editor';
 import { CapabilityManager } from './capabilities';
@@ -14,9 +14,8 @@ import { GitHubClient, GitHubError, type GitHubCommit, type GitHubUser } from '.
 import { clearToken, loadCachedUser, loadToken, saveCachedUser, saveToken } from './git/storage';
 import { parseRepoInput, repoUrl, sanitizeRepoName, shortSha } from './git/utils';
 import type {
-  AppState, Capability, FileNode, OutlineItem, PanelId, ProjectSource, Tab,
+  AppState, Capability, FileNode, OutlineItem, PanelId, ProjectMeta, ProjectSource, Tab,
 } from './types';
-import type { RecentProject } from './projects';
 
 type ToastKind = 'info' | 'success' | 'error';
 
@@ -116,7 +115,7 @@ export class App {
   private statusTimer: number | undefined;
   private tabObserver: ResizeObserver | null = null;
   private persistedTabs = '';
-  private projectRequestId = 0;
+  private unavailableProject: RecentProject | null = null;
   private githubToken = loadToken();
   private githubUser: GitHubUser | null = loadCachedUser();
   private git: GitController | null = null;
@@ -176,9 +175,7 @@ export class App {
     this.els.toastHost = h('div', { class: 'toast-host' });
     this.overlay.append(this.els.toastHost);
 
-    this.projects = new ProjectManager((project) => {
-      void this.onProjectOpened(project);
-    });
+    this.projects = new ProjectManager((project) => this.onProjectOpened(project));
     this.projects.setToken(this.githubToken ?? '');
     if (this.githubToken) void this.refreshGitHubUser();
     this.tabs = new TabManager({
@@ -186,7 +183,9 @@ export class App {
       onEvict: (tab) => this.setStatus(t('tabs.autoClosed', { file: tab.name }), 'info'),
     });
     this.editor = new EditorHost(this.els.editorHost, {
-      onState: (tab, state, scrollTop) => this.tabs.saveState(tab.path, state, scrollTop),
+      onState: (tab, state, scrollTop) => {
+        if (this.tabs.tabs.includes(tab)) this.tabs.saveState(tab.path, state, scrollTop);
+      },
       onDirty: (tab) => this.onEditorDirty(tab),
       onCursor: (line, col, selection) => this.onCursor(line, col, selection),
     });
@@ -227,15 +226,19 @@ export class App {
     this.bindGlobalEvents();
     this.bindTabResize();
     this.renderAll();
-    await this.projects.openDemo();
+    const unavailable = await this.projects.restoreLast();
+    if (unavailable && !this.state.project) {
+      this.unavailableProject = unavailable;
+      this.renderWelcome();
+    }
   }
 
   /* ── Shell ─────────────────────────────────────────────────────── */
 
   private buildShell(): Els {
-    const projectAvatar = h('span', { class: 'project-avatar', text: 'D' });
-    const projectName = h('span', { class: 'project-name', text: 'Daymark Demo' });
-    const projectMeta = h('span', { class: 'project-meta', text: 'demo · main' });
+    const projectAvatar = h('span', { class: 'project-avatar', html: icon('folder', 17) });
+    const projectName = h('span', { class: 'project-name' });
+    const projectMeta = h('span', { class: 'project-meta' });
     const projectTrigger = h('button', {
       class: 'project-trigger', id: 'project-trigger', 'aria-haspopup': 'menu', 'aria-expanded': 'false',
       title: t('titlebar.switchProject'),
@@ -426,6 +429,8 @@ export class App {
       this.els.projectMeta.textContent = `${kind}${project.branch ? ` · ${project.branch}` : ''}`;
       this.els.projectAvatar.textContent = projectInitial(project.name);
       this.els.projectAvatar.style.setProperty('--avatar', project.color || '#5eead4');
+    } else {
+      this.els.projectName.textContent = t('projects.title');
     }
     this.els.projectTrigger.setAttribute('aria-expanded', String(this.state.projectMenuOpen));
     this.els.installButton.hidden = !this.state.installAvailable;
@@ -779,7 +784,7 @@ export class App {
           h('span', { class: 'pm-avatar', style: `--avatar:${color}`, text: projectInitial(item.name) }),
           h('span', { class: 'pm-item-copy' },
             h('span', { class: 'pm-item-name', text: item.name }),
-            h('span', { class: 'pm-item-meta', text: recentSubtitle(item as RecentProject) }),
+            h('span', { class: 'pm-item-meta', text: recentSubtitle(item) }),
           ),
           h('span', { class: 'pm-item-tail' },
             item.lastOpened ? h('span', { class: 'pm-time', text: timeAgo(item.lastOpened) }) : null,
@@ -887,12 +892,10 @@ export class App {
     setTimeout(() => repoInput.focus(), 30);
   }
 
-  private async openProjectFromMenu(item: { id: string; kind: string; owner?: string; repo?: string }): Promise<void> {
+  private async openProjectFromMenu(item: ProjectMeta): Promise<void> {
     this.closePopover();
     try {
-      if (item.kind === 'demo') await this.projects.openDemo();
-      else if (item.kind === 'github' && item.owner && item.repo) await this.projects.openGitHub(`${item.owner}/${item.repo}`);
-      else await this.projects.openLocal();
+      await this.projects.openRecent(item);
     } catch (error) {
       this.showToast(error instanceof Error ? error.message : String(error), 'error');
     }
@@ -921,9 +924,9 @@ export class App {
 
   /* ── Project lifecycle ─────────────────────────────────────────── */
 
-  private async onProjectOpened(project: ProjectSource): Promise<void> {
-    const request = ++this.projectRequestId;
+  private onProjectOpened(project: ProjectSource): void {
     this.closePopover();
+    this.unavailableProject = null;
     this.state.project = project;
     this.git = null;
     this.gitLoading = false;
@@ -945,23 +948,17 @@ export class App {
     this.saveTimers.forEach((timer) => window.clearTimeout(timer));
     this.saveTimers.clear();
     this.persistedTabs = '';
-    this.tabs.reset();
     this.renderTitlebar();
-    this.renderTree();
-    this.renderWelcome();
-    this.renderStatus();
     if (this.state.leftPanel === 'git') this.renderGitPanel();
-    this.persistTabsNow();
 
     const saved = this.loadTabs(project.id);
     const valid = saved.tabs.filter((item) => project.files.includes(item.path));
-    if (valid.length && request === this.projectRequestId) {
+    if (valid.length) {
       this.tabs.restore(valid, saved.active);
-      this.expandTo(this.tabs.activePath ?? '');
-      this.renderTree();
       return;
     }
 
+    this.tabs.reset();
     this.openInitialFiles(project);
   }
 
@@ -1003,10 +1000,6 @@ export class App {
     if (data === this.persistedTabs) return;
     this.persistedTabs = data;
     try { localStorage.setItem(`daymark.tabs.${project.id}`, data); } catch { /* quota */ }
-  }
-
-  private persistTabsNow(): void {
-    this.saveTabsNow();
   }
 
   private expandTo(path: string): void {
@@ -1105,7 +1098,7 @@ export class App {
       return;
     }
     this.els.editorWrap.classList.add('has-tab');
-    if (this.editor.activeTab?.path === tab.path) return;
+    if (this.editor.activeTab === tab) return;
     void this.editor.show(tab, project).then(() => {
       this.scheduleOutline();
     });
@@ -1365,7 +1358,7 @@ export class App {
     if (project.kind === 'github' && project.owner && project.repo) {
       this.showToast(t('tree.refreshingGithub'), 'info');
       try {
-        await this.projects.openGitHub(`${project.owner}/${project.repo}`);
+        await this.projects.openRecent(project);
       } catch (error) {
         this.showToast(error instanceof Error ? error.message : String(error), 'error');
       }
@@ -1421,6 +1414,7 @@ export class App {
     if (hasTabs) return;
     clear(this.els.welcome);
     const project = this.state.project;
+    const unavailable = this.unavailableProject;
     const cards = [
       { icon: 'github', title: t('welcome.github'), note: t('welcome.githubNote'), run: () => this.openProjectMenu('github') },
       { icon: 'folder-open', title: t('welcome.folder'), note: t('welcome.folderNote'), run: () => void this.openLocalProject() },
@@ -1433,7 +1427,11 @@ export class App {
         h('h1', { class: 'welcome-title', text: project ? t('welcome.readyTitle') : t('welcome.emptyTitle') }),
         h('p', { class: 'welcome-sub', text: project
           ? t('welcome.readyText', { project: project.name })
-          : t('welcome.emptyText') }),
+          : unavailable ? t('welcome.reopenText', { project: unavailable.name }) : t('welcome.emptyText') }),
+        unavailable ? h('button', {
+          class: 'btn btn-primary welcome-reopen',
+          onclick: () => void this.openProjectFromMenu(unavailable),
+        }, t('welcome.reopen')) : null,
         h('div', { class: 'welcome-cards' }, ...cards.map((card) => h('button', {
           class: 'welcome-card', onclick: card.run,
         }, h('span', { class: 'welcome-card-icon', html: icon(card.icon, 20) }), h('span', { class: 'welcome-card-copy' }, h('strong', { text: card.title }), h('small', { text: card.note })), h('span', { class: 'welcome-card-arrow', html: icon('chevron-right', 14) })))),

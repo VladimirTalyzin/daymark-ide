@@ -540,6 +540,7 @@ button:disabled { cursor: default; }
 .welcome-kicker { font: 9px/1 var(--mono); letter-spacing: 0.2em; color: var(--text-3); text-transform: uppercase; }
 .welcome-title { margin: 10px 0 5px; font-size: 27px; line-height: 1.18; letter-spacing: -0.035em; color: var(--text-strong); font-weight: 650; }
 .welcome-sub { margin: 0; max-width: 500px; color: var(--text-2); font-size: 12px; line-height: 1.65; }
+.welcome-reopen { margin-top: 12px; }
 .welcome-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; width: 100%; margin-top: 24px; }
 .welcome-card {
   display: flex; align-items: center; gap: 9px; min-width: 0;
