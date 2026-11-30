@@ -55,6 +55,12 @@ export interface GitHubBranch {
   commit: GitHubCommit;
 }
 
+export interface GitHubComparison {
+  status: 'ahead' | 'behind' | 'diverged' | 'identical';
+  ahead_by: number;
+  behind_by: number;
+}
+
 export interface TreeChange {
   path: string;
   mode?: '100644';
@@ -97,8 +103,12 @@ export class GitHubClient {
   private async error(response: Response): Promise<GitHubError> {
     let detail = `${response.status} ${response.statusText}`;
     try {
-      const data = await response.json() as { message?: string; documentation_url?: string };
-      if (data.message) detail = data.message;
+      const data = await response.json() as { message?: string; errors?: (string | { code?: string; message?: string })[] };
+      if (typeof data.message === 'string') detail = data.message;
+      if (Array.isArray(data.errors)) {
+        const details = data.errors.map((item) => typeof item === 'string' ? item : item?.message || item?.code).filter(Boolean);
+        if (details.length) detail = `${detail}. ${details.join('. ')}`;
+      }
     } catch { /* ignore */ }
     const lower = detail.toLowerCase();
     if (response.status === 401) return new GitHubError('GitHub token is invalid or expired', 401, 'auth');
@@ -124,6 +134,25 @@ export class GitHubClient {
       if (error instanceof GitHubError && error.kind === 'not-found') return null;
       throw error;
     }
+  }
+
+  async listBranches(owner: string, repo: string): Promise<GitHubBranch[]> {
+    const branches: GitHubBranch[] = [];
+    const pageSize = 100;
+    for (let page = 1; ; page++) {
+      const batch = await this.request<GitHubBranch[]>(`/repos/${owner}/${repo}/branches?per_page=${pageSize}&page=${page}`);
+      branches.push(...batch);
+      if (batch.length < pageSize) return branches;
+    }
+  }
+
+  async hasBranches(owner: string, repo: string): Promise<boolean> {
+    const branches = await this.request<GitHubBranch[]>(`/repos/${owner}/${repo}/branches?per_page=1`);
+    return branches.length > 0;
+  }
+
+  compareCommits(owner: string, repo: string, base: string, head: string): Promise<GitHubComparison> {
+    return this.request<GitHubComparison>(`/repos/${owner}/${repo}/compare/${encodeURIComponent(base)}...${encodeURIComponent(head)}?per_page=1`);
   }
 
   getCommit(owner: string, repo: string, sha: string): Promise<GitHubCommit> {

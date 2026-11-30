@@ -7,6 +7,7 @@ import { t } from './i18n';
 const DEMO_FILES = demoData as Record<string, string>;
 const DEMO_EDITS_KEY = 'daymark.demo.edits.v1';
 const RECENTS_KEY = 'daymark.projects.v1';
+const workspaceWrites = new Map<string, Promise<unknown>>();
 
 const BINARY_EXT = new Set([
   'png', 'jpg', 'jpeg', 'gif', 'webp', 'ico', 'bmp', 'avif', 'pdf', 'zip', 'gz', 'tar',
@@ -62,28 +63,61 @@ function flattenFiles(node: FileNode, out: string[] = []): string[] {
   return out;
 }
 
-function idFor(meta: { kind: ProjectKind; name: string; owner?: string; repo?: string }): string {
-  if (meta.kind === 'demo') return 'demo:daymark';
-  if (meta.kind === 'github' && meta.owner && meta.repo) return `github:${meta.owner}/${meta.repo}`;
-  return `local:${meta.name}`;
+function filePathParts(path: string): string[] {
+  const parts = path.split('/');
+  if (parts.some((part) => !part || part === '.' || part === '..' || /[\\\u0000-\u001f]/.test(part))) {
+    throw new Error(t('tree.invalidPath'));
+  }
+  return parts;
 }
 
-function readDemoEdits(): Record<string, string> {
+function ensureVirtualPath(path: string, existing: Iterable<string>): void {
+  filePathParts(path);
+  for (const item of existing) {
+    if (item === path || item.startsWith(`${path}/`) || path.startsWith(`${item}/`)) {
+      throw new Error(t('tree.fileExists', { path }));
+    }
+  }
+}
+
+function withWorkspaceLock<T>(id: string, action: () => Promise<T> | T): Promise<T> {
+  if (typeof navigator !== 'undefined' && navigator.locks) {
+    return navigator.locks.request(`daymark.files.${id}`, () => action());
+  }
+  const previous = workspaceWrites.get(id) ?? Promise.resolve();
+  const write = previous.catch(() => undefined).then(action);
+  workspaceWrites.set(id, write);
+  return write.finally(() => {
+    if (workspaceWrites.get(id) === write) workspaceWrites.delete(id);
+  });
+}
+
+function readDemoEdits(): Record<string, string | null> {
   try {
     const raw = localStorage.getItem(DEMO_EDITS_KEY);
-    return raw ? JSON.parse(raw) as Record<string, string> : {};
+    const edits = raw ? JSON.parse(raw) as Record<string, unknown> : {};
+    return Object.fromEntries(Object.entries(edits).filter(
+      (entry): entry is [string, string | null] => entry[1] === null || typeof entry[1] === 'string',
+    ));
   } catch {
     return {};
   }
 }
 
-function saveDemoEdits(edits: Record<string, string>): void {
-  try { localStorage.setItem(DEMO_EDITS_KEY, JSON.stringify(edits)); } catch { /* quota */ }
+function saveDemoEdits(edits: Record<string, string | null>): void {
+  localStorage.setItem(DEMO_EDITS_KEY, JSON.stringify(edits));
 }
 
 export function createDemoProject(): ProjectSource {
-  const edits = readDemoEdits();
-  const content = new Map<string, string>(Object.entries({ ...DEMO_FILES, ...edits }));
+  const readContent = () => {
+    const files = new Map(Object.entries(DEMO_FILES));
+    for (const [path, value] of Object.entries(readDemoEdits())) {
+      if (value === null) files.delete(path);
+      else files.set(path, value);
+    }
+    return files;
+  };
+  let content = readContent();
   const tree = buildTree([...content.keys()]);
   const project: ProjectSource = {
     id: 'demo:daymark',
@@ -100,15 +134,39 @@ export function createDemoProject(): ProjectSource {
       return value;
     },
     async writeFile(path, value) {
-      content.set(path, value);
-      const current = readDemoEdits();
-      current[path] = value;
-      saveDemoEdits(current);
-      refreshDemoProject(project, content);
+      await withWorkspaceLock(project.id, () => {
+        saveDemoEdits({ ...readDemoEdits(), [path]: value });
+        content.set(path, value);
+        refreshDemoProject(project, content);
+      });
     },
     async createFile(path, value) {
-      if (content.has(path)) return this.writeFile?.(path, value);
-      await this.writeFile?.(path, value);
+      await withWorkspaceLock(project.id, () => {
+        const files = readContent();
+        ensureVirtualPath(path, files.keys());
+        saveDemoEdits({ ...readDemoEdits(), [path]: value });
+        files.set(path, value);
+        content = files;
+        refreshDemoProject(project, content);
+      });
+    },
+    async renameFile(from, to) {
+      await withWorkspaceLock(project.id, () => {
+        const files = readContent();
+        const value = files.get(from);
+        if (value === undefined) throw new Error(t('error.fileNotFound', { path: from }));
+        ensureVirtualPath(to, files.keys());
+        saveDemoEdits({ ...readDemoEdits(), [from]: null, [to]: value });
+        files.delete(from);
+        files.set(to, value);
+        content = files;
+        refreshDemoProject(project, content);
+      });
+    },
+    async fileExists(path) { return content.has(path); },
+    refreshWorkingCopy() {
+      content = readContent();
+      refreshDemoProject(project, content);
     },
   };
   return project;
@@ -127,6 +185,8 @@ type AnyDirHandle = {
   values(): AsyncIterableIterator<AnyHandle>;
   getFileHandle(name: string, options?: { create?: boolean }): Promise<AnyFileHandle>;
   getDirectoryHandle(name: string, options?: { create?: boolean }): Promise<AnyDirHandle>;
+  removeEntry(name: string): Promise<void>;
+  isSameEntry?(other: AnyDirHandle): Promise<boolean>;
   queryPermission?(opts: { mode: string }): Promise<PermissionState>;
   requestPermission?(opts: { mode: string }): Promise<PermissionState>;
 };
@@ -134,7 +194,7 @@ type AnyFileHandle = {
   name: string;
   kind: 'file';
   getFile(): Promise<File>;
-  createWritable(): Promise<{ write(data: string): Promise<void>; close(): Promise<void> }>;
+  createWritable(): Promise<{ write(data: string | Blob): Promise<void>; close(): Promise<void>; abort?(): Promise<void> }>;
   queryPermission?(opts: { mode: string }): Promise<PermissionState>;
   requestPermission?(opts: { mode: string }): Promise<PermissionState>;
 };
@@ -151,11 +211,21 @@ export async function createLocalProject(): Promise<ProjectSource> {
     throw new Error(t('error.folderUnsupported'));
   }
   const root = await window.showDirectoryPicker({ mode: 'readwrite' });
-  const project = await indexLocalProject(root);
+  let id = `local:${root.name}:${crypto.randomUUID()}`;
   try {
-    await localFolderRequest('readwrite', (store) => store.put(root, project.id));
+    const keys = await localFolderRequest<IDBValidKey[]>('readonly', (store) => store.getAllKeys());
+    const prefix = `local:${root.name}`;
+    for (const key of keys) {
+      if (typeof key !== 'string' || (key !== prefix && !key.startsWith(`${prefix}:`))) continue;
+      const known = await localFolderRequest<AnyDirHandle | undefined>('readonly', (store) => store.get(key));
+      if (known && await root.isSameEntry?.(known)) {
+        id = key;
+        break;
+      }
+    }
+    await localFolderRequest('readwrite', (store) => store.put(root, id));
   } catch { /* folder can still be used in this session */ }
-  return project;
+  return indexLocalProject(root, id);
 }
 
 async function localFolderRequest<T>(
@@ -180,32 +250,67 @@ async function localFolderRequest<T>(
   }
 }
 
-async function indexLocalProject(root: AnyDirHandle): Promise<ProjectSource> {
-  const handles = new Map<string, AnyFileHandle>();
-  const paths: string[] = [];
+async function folderForFile(root: AnyDirHandle, path: string, create = false): Promise<{ dir: AnyDirHandle; name: string }> {
+  const parts = filePathParts(path);
+  const name = parts.pop()!;
+  let dir = root;
+  for (const part of parts) dir = await dir.getDirectoryHandle(part, { create });
+  return { dir, name };
+}
 
+async function findLocalFile(root: AnyDirHandle, path: string): Promise<AnyFileHandle | undefined> {
+  try {
+    const { dir, name } = await folderForFile(root, path);
+    return await dir.getFileHandle(name);
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'NotFoundError') return undefined;
+    throw error;
+  }
+}
+
+async function writeLocalFile(handle: AnyFileHandle, value: string | Blob): Promise<void> {
+  const writable = await handle.createWritable();
+  try {
+    await writable.write(value);
+    await writable.close();
+  } catch (error) {
+    await writable.abort?.().catch(() => undefined);
+    throw error;
+  }
+}
+
+async function scanLocalFiles(root: AnyDirHandle): Promise<Map<string, AnyFileHandle>> {
+  const files = new Map<string, AnyFileHandle>();
   async function walk(dir: AnyDirHandle, prefix: string): Promise<void> {
     for await (const handle of dir.values()) {
-      if (handle.name.startsWith('.') && handle.name !== '.env.example') continue;
+      if (handle.name.startsWith('.') && handle.name !== '.env.example' && handle.name !== '.gitignore') continue;
       const path = prefix ? `${prefix}/${handle.name}` : handle.name;
       if (handle.kind === 'directory') {
         if (HEAVY_DIRS.has(handle.name)) continue;
         await walk(handle, path);
       } else if (isProbablyText(path)) {
-        handles.set(path, handle);
-        paths.push(path);
+        files.set(path, handle);
       }
     }
   }
-
   await walk(root, '');
-  const tree = buildTree(paths);
+  return files;
+}
+
+async function indexLocalProject(root: AnyDirHandle, id: string): Promise<ProjectSource> {
+  let handles = await scanLocalFiles(root);
+  const updateTree = () => {
+    project.tree = buildTree([...handles.keys()]);
+    project.files = flattenFiles(project.tree);
+    project.description = t('projects.localFolder', { count: project.files.length });
+  };
+  const tree = buildTree([...handles.keys()]);
   const project: ProjectSource = {
-    id: idFor({ kind: 'local', name: root.name }),
+    id,
     name: root.name,
     kind: 'local',
     branch: 'local',
-    description: t('projects.localFolder', { count: paths.length }),
+    description: t('projects.localFolder', { count: handles.size }),
     color: '#f2cc60',
     tree,
     files: flattenFiles(tree),
@@ -225,32 +330,55 @@ async function indexLocalProject(root: AnyDirHandle): Promise<ProjectSource> {
         const permission = await handle.requestPermission({ mode: 'readwrite' });
         if (permission !== 'granted') throw new Error(t('error.writeDenied'));
       }
-      const writable = await handle.createWritable();
-      await writable.write(value);
-      await writable.close();
-      refreshLocalProject(project, paths);
+      await writeLocalFile(handle, value);
     },
     async createFile(path, value) {
-      const parts = path.split('/').filter(Boolean);
-      const name = parts.pop();
-      if (!name) throw new Error(t('error.fileNotFound', { path }));
-      let dir = root;
-      for (const part of parts) dir = await dir.getDirectoryHandle(part, { create: true });
+      if (await findLocalFile(root, path)) throw new Error(t('tree.fileExists', { path }));
+      const { dir, name } = await folderForFile(root, path, true);
       const handle = await dir.getFileHandle(name, { create: true });
-      const writable = await handle.createWritable();
-      await writable.write(value);
-      await writable.close();
+      try {
+        await writeLocalFile(handle, value);
+      } catch (error) {
+        await dir.removeEntry(name).catch(() => undefined);
+        throw error;
+      }
       handles.set(path, handle);
-      if (!paths.includes(path)) paths.push(path);
-      refreshLocalProject(project, paths);
+      updateTree();
+    },
+    async renameFile(from, to) {
+      if (await findLocalFile(root, to)) throw new Error(t('tree.fileExists', { path: to }));
+      const source = await folderForFile(root, from);
+      const file = await (await source.dir.getFileHandle(source.name)).getFile();
+      const target = await folderForFile(root, to, true);
+      const handle = await target.dir.getFileHandle(target.name, { create: true });
+      try {
+        await writeLocalFile(handle, file);
+        await source.dir.removeEntry(source.name);
+      } catch (error) {
+        await target.dir.removeEntry(target.name).catch(() => undefined);
+        throw error;
+      }
+      handles.delete(from);
+      handles.set(to, handle);
+      updateTree();
+    },
+    async refresh() {
+      handles = await scanLocalFiles(root);
+      updateTree();
+    },
+    async fileExists(path) { return Boolean(await findLocalFile(root, path)); },
+    async revealFile(path) {
+      if (handles.has(path)) return true;
+      const parts = filePathParts(path);
+      if (!isProbablyText(path) || parts.includes('.git') || /^(?:\.env)(?:$|\.(?!example$))/.test(parts.at(-1)!)) return false;
+      const handle = await findLocalFile(root, path);
+      if (!handle) return false;
+      handles.set(path, handle);
+      updateTree();
+      return true;
     },
   };
   return project;
-}
-
-function refreshLocalProject(project: ProjectSource, paths: string[]): void {
-  project.tree = buildTree(paths);
-  project.files = flattenFiles(project.tree);
 }
 
 /* ── GitHub (public read, optional token in session) ───────────────── */
@@ -309,19 +437,57 @@ export async function createGitHubProject(input: string | GitHubProjectLocation,
   const paths: string[] = [];
   for (const item of treeData.tree) {
     if (item.type !== 'blob') continue;
-    if (!isProbablyText(item.path)) continue;
-    if (paths.length >= 2500) break;
     blobs.set(item.path, item.sha);
-    paths.push(item.path);
+    if (paths.length < 2500 && isProbablyText(item.path)) paths.push(item.path);
   }
-  const overlay = loadOverlay(parsed.owner, parsed.repo);
-  for (const path of Object.keys(overlay)) {
-    if (isProbablyText(path) && !paths.includes(path)) paths.push(path);
+  const { owner, repo } = parsed;
+  const legacyId = `github:${owner}/${repo}`;
+  const legacyBranch = readRecents().find((item) => item.id.toLowerCase() === legacyId.toLowerCase())?.branch
+    || info.default_branch;
+  let overlay = loadOverlay(owner, repo, branch, legacyBranch);
+  const sourcePaths = () => {
+    const visible = new Set(paths);
+    for (const [path, value] of Object.entries(overlay)) {
+      if (value === null) visible.delete(path);
+      else if (isProbablyText(path)) visible.add(path);
+    }
+    return [...visible];
+  };
+  const updateTree = () => {
+    project.tree = buildTree(sourcePaths());
+    project.files = flattenFiles(project.tree);
+  };
+  const setOverlay = (next: typeof overlay, structural = true) => {
+    writeOverlay(owner, repo, branch, next);
+    overlay = next;
+    if (structural) updateTree();
+  };
+  async function destinationExists(path: string): Promise<boolean> {
+    if (Object.hasOwn(overlay, path)) return overlay[path] !== null;
+    if (treeData.tree.some((item) => item.path === path)) return true;
+    if (!treeData.truncated) return false;
+    const encodedPath = path.split('/').map(encodeURIComponent).join('/');
+    const response = await fetch(
+      `https://api.github.com/repos/${owner}/${repo}/contents/${encodedPath}?ref=${encodeURIComponent(branch)}`,
+      { headers },
+    );
+    if (response.status === 404) return false;
+    if (!response.ok) throw await githubError(response);
+    return true;
   }
-  const tree = buildTree(paths);
+  const readOverlay = () => loadOverlay(owner, repo, branch, legacyBranch);
+
+  function refreshOverlay(next: typeof overlay): void {
+    const differs = Object.keys(next).length !== Object.keys(overlay).length
+      || Object.keys(next).some((path) => (next[path] === null) !== (overlay[path] === null) || !Object.hasOwn(overlay, path));
+    overlay = next;
+    if (differs) updateTree();
+  }
+  const tree = buildTree(sourcePaths());
   const cache = new Map<string, string>();
   const project: ProjectSource = {
-    id: idFor({ kind: 'github', name: info.name, owner: parsed.owner, repo: parsed.repo }),
+    id: `${legacyId.toLowerCase()}@${encodeURIComponent(branch)}`,
+    legacyStorageId: branch === legacyBranch ? legacyId : undefined,
     name: info.full_name,
     kind: 'github',
     branch,
@@ -334,8 +500,11 @@ export async function createGitHubProject(input: string | GitHubProjectLocation,
     readOnly: false,
     async readFile(path, signal) {
       signal?.throwIfAborted();
-      const local = overlay[path];
-      if (local !== undefined) return local;
+      if (Object.hasOwn(overlay, path)) {
+        const local = overlay[path];
+        if (local === null) throw new Error(t('error.fileNotFound', { path }));
+        return local;
+      }
       const cached = cache.get(path);
       if (cached !== undefined) return cached;
       const sha = blobs.get(path);
@@ -354,19 +523,36 @@ export async function createGitHubProject(input: string | GitHubProjectLocation,
       return text;
     },
     async writeFile(path, value) {
-      overlay[path] = value;
-      writeOverlay(parsed.owner, parsed.repo, overlay);
-      cache.set(path, value);
-      if (!project.files.includes(path)) {
-        project.files = [...project.files, path];
-        project.tree = buildTree(project.files);
-      }
+      await withWorkspaceLock(project.id, () => {
+        refreshOverlay(readOverlay());
+        setOverlay({ ...overlay, [path]: value }, !project.files.includes(path));
+      });
     },
     async createFile(path, value) {
-      await this.writeFile?.(path, value);
+      await withWorkspaceLock(project.id, async () => {
+        refreshOverlay(readOverlay());
+        ensureVirtualPath(path, sourcePaths());
+        if (await destinationExists(path)) throw new Error(t('tree.fileExists', { path }));
+        setOverlay({ ...overlay, [path]: value });
+      });
+    },
+    async renameFile(from, to) {
+      await withWorkspaceLock(project.id, async () => {
+        refreshOverlay(readOverlay());
+        ensureVirtualPath(to, sourcePaths());
+        if (await destinationExists(to)) throw new Error(t('tree.fileExists', { path: to }));
+        const value = await project.readFile(from);
+        setOverlay({ ...overlay, [from]: null, [to]: value });
+      });
     },
     modifiedPaths() {
       return new Set(Object.keys(overlay));
+    },
+    removedPaths() {
+      return new Set(Object.keys(overlay).filter((path) => overlay[path] === null));
+    },
+    refreshWorkingCopy() {
+      refreshOverlay(readOverlay());
     },
   };
   return project;
@@ -413,8 +599,12 @@ function saveRecent(project: ProjectSource): void {
 export class ProjectManager {
   current: ProjectSource | null = null;
   private token: string | undefined;
+  private activation: Promise<void> = Promise.resolve();
 
-  constructor(private readonly onChange: (project: ProjectSource) => void) {}
+  constructor(
+    private readonly onChange: (project: ProjectSource) => void,
+    private readonly beforeChange?: () => Promise<void>,
+  ) {}
 
   recents(): RecentProject[] {
     return readRecents();
@@ -430,7 +620,10 @@ export class ProjectManager {
       color: '#5eead4',
       lastOpened: Date.now(),
     };
-    return [demo, ...this.recents().filter((item) => item.kind !== 'demo')];
+    const recent = this.recents().filter((item) => item.kind !== 'demo');
+    return [demo, ...recent.filter((item) => !recent.some((other) =>
+      other.id.startsWith(`${item.id.toLowerCase()}@`) && other.branch === item.branch,
+    ))];
   }
 
   setToken(token: string): void {
@@ -445,7 +638,7 @@ export class ProjectManager {
     const item = this.recents()[0];
     if (this.current) return null;
     if (!item || item.kind === 'demo') {
-      this.activate(createDemoProject(), false);
+      await this.activate(createDemoProject(), false);
       return null;
     }
 
@@ -455,26 +648,37 @@ export class ProjectManager {
     } catch { /* keep the selection available to reopen */ }
     if (this.current) return null;
     if (!project) return item;
-    this.activate(project, false);
+    await this.activate(project, false);
     return null;
   }
 
   async openDemo(): Promise<ProjectSource> {
     const project = createDemoProject();
-    this.activate(project);
+    await this.activate(project);
     return project;
   }
 
   async openLocal(): Promise<ProjectSource> {
     const project = await createLocalProject();
-    this.activate(project);
+    await this.activate(project);
     return project;
   }
 
   async openGitHub(input: string, token?: string): Promise<ProjectSource> {
     const project = await createGitHubProject(input, token ?? this.token);
     if (token) this.token = token;
-    this.activate(project);
+    await this.activate(project);
+    return project;
+  }
+
+  async openGitHubBranch(item: ProjectMeta, branch: string): Promise<ProjectSource> {
+    if (item.kind !== 'github' || !item.owner || !item.repo) throw new Error(t('error.repoInvalid'));
+    return this.openRecent({ ...item, branch });
+  }
+
+  async openDemoPreview(): Promise<ProjectSource> {
+    const project = createDemoProject();
+    await this.activate(project, false);
     return project;
   }
 
@@ -482,7 +686,7 @@ export class ProjectManager {
     if (item.kind === 'demo') return this.openDemo();
     const project = await this.loadRecentProject(item, true);
     if (!project) return this.openLocal();
-    this.activate(project);
+    await this.activate(project);
     return project;
   }
 
@@ -505,13 +709,21 @@ export class ProjectManager {
       if (requestAccess) throw new Error(t('error.writeDenied'));
       return null;
     }
-    return indexLocalProject(root);
+    return indexLocalProject(root, item.id);
   }
 
-  private activate(project: ProjectSource, remember = true): void {
-    this.current = project;
-    if (remember) saveRecent(project);
-    this.onChange(project);
+  private activate(project: ProjectSource, remember = true): Promise<void> {
+    const next = this.activation.then(async () => {
+      if (this.current) {
+        await this.beforeChange?.();
+        project.refreshWorkingCopy?.();
+      }
+      this.current = project;
+      if (remember) saveRecent(project);
+      this.onChange(project);
+    });
+    this.activation = next.catch(() => undefined);
+    return next;
   }
 }
 

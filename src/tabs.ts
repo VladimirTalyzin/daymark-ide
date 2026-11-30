@@ -89,6 +89,20 @@ export class TabManager {
     return true;
   }
 
+  rename(from: string, to: string, keepEditorState: boolean): void {
+    const index = this.tabs.findIndex((tab) => tab.path === from);
+    if (index < 0) return;
+    const tab = this.tabs[index];
+    this.tabs[index] = {
+      ...tab,
+      path: to,
+      name: to.slice(to.lastIndexOf('/') + 1),
+      state: keepEditorState ? tab.state : undefined,
+    };
+    if (this.activePath === from) this.activePath = to;
+    this.options.onChange();
+  }
+
   closeOthers(path: string): void {
     const keep = this.tabs.find((tab) => tab.path === path);
     if (!keep) return;

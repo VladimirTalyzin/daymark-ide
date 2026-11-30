@@ -187,7 +187,6 @@ export class CapabilityManager {
   enableAutoloaded(): void {
     for (const id of this.autoload) {
       if (id === 'python') void this.enablePython(false);
-      else if (id === 'agent-local') void this.checkAgent();
       else if (id === PROJECT_TYPES_CAPABILITY) void this.enableProjectTypes();
       else if (isSyntaxCapability(id)) void this.enableSyntax(syntaxLanguageFromCapability(id));
     }
@@ -224,47 +223,47 @@ export class CapabilityManager {
     this.callbacks.onChange(id);
   }
 
-  async enablePython(openConsole = true): Promise<void> {
-    if (this.isPythonReady()) {
-      if (openConsole) this.callbacks.onPythonReady();
-      return;
-    }
-    if (this.getStatus('python') === 'starting') return;
-    this.pythonError = '';
-    this.set('python', 'starting', 0.2);
-    this.callbacks.onOutput(t('cap.console.download'), 'sys');
-
-    let runner: PythonRunner | undefined;
+  async enablePython(openConsole = true): Promise<boolean> {
+    let runner = this.python;
     try {
-      runner = new PythonRunner((text, kind) => this.callbacks.onOutput(text, kind));
-      this.python = runner;
+      if (!runner) {
+        this.pythonError = '';
+        this.set('python', 'starting', 0.2);
+        this.callbacks.onOutput(t('cap.console.download'), 'sys');
+        runner = new PythonRunner((text, kind) => this.callbacks.onOutput(text, kind));
+        this.python = runner;
+      }
       const version = await runner.ready;
-      if (this.python !== runner) return;
-      this.pythonVersion = version;
-      this.set('python', 'ready', 1);
-      this.callbacks.onOutput(t('cap.console.readyMessage'), 'sys');
+      if (this.python !== runner) return false;
+      if (!this.isPythonReady()) {
+        this.pythonVersion = version;
+        this.set('python', 'ready', 1);
+        this.callbacks.onOutput(t('cap.console.readyMessage'), 'sys');
+      }
       if (openConsole) this.callbacks.onPythonReady();
+      return true;
     } catch (error) {
-      if (runner && this.python !== runner) return;
+      if (runner && this.python !== runner) return false;
       this.python = null;
       this.pythonError = error instanceof Error ? error.message : String(error);
       runner?.dispose(new Error(this.pythonError));
       this.set('python', 'error', 0);
       this.callbacks.onOutput(t('cap.console.loadError', { message: this.pythonError }), 'err');
+      return false;
     }
   }
 
-  resetPython(): void {
+  resetPython(stopped = false): void {
     this.python?.dispose(new Error(t('cap.console.notEnabled')));
     this.python = null;
     this.pythonError = '';
     this.set('python', 'idle', 0);
-    this.callbacks.onOutput(t('cap.console.reset'), 'sys');
+    this.callbacks.onOutput(t(stopped ? 'cap.console.stopped' : 'cap.console.reset'), 'sys');
   }
 
-  async runPython(code: string): Promise<void> {
+  async runPython(code: string, path?: string): Promise<void> {
     if (!this.python || !this.isPythonReady()) throw new Error(t('cap.console.notEnabled'));
-    await this.python.run(code);
+    await this.python.run(code, path);
   }
 
   async enableSyntax(language: FileSyntaxLanguage): Promise<void> {
@@ -373,28 +372,12 @@ export class CapabilityManager {
     this.set(PROJECT_TYPES_CAPABILITY, 'error', 0);
   }
 
-  async checkAgent(url = 'http://127.0.0.1:7331/health'): Promise<boolean> {
-    if (this.getStatus('agent-local') === 'starting') return false;
-    this.agentError = '';
-    this.set('agent-local', 'starting', 0.4);
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 1800);
-    try {
-      const response = await fetch(url, { signal: controller.signal, cache: 'no-store' });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      this.set('agent-local', 'ready', 1);
-      this.callbacks.onOutput(t('cap.console.agentReady'), 'sys');
-      return true;
-    } catch (error) {
-      this.agentError = error instanceof Error ? error.message : String(error);
-      this.set('agent-local', 'error', 0);
-      return false;
-    } finally {
-      window.clearTimeout(timer);
-    }
+  setAgentState(status: 'idle' | 'starting' | 'ready' | 'error', error = ''): void {
+    this.agentError = error;
+    this.set('agent-local', status, status === 'ready' ? 1 : status === 'starting' ? 0.4 : 0);
   }
 
   commandForAgent(): string {
-    return 'uvx daymark-agent --workspace . --port 7331 --token dev';
+    return `node agent/index.mjs --workspace "<project path>" --origin "${location.origin}"`;
   }
 }

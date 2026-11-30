@@ -58,7 +58,8 @@ export class PwaController {
 
   private async register(): Promise<void> {
     try {
-      const registration = await navigator.serviceWorker.register('/sw.js');
+      const base = new URL(import.meta.env.BASE_URL, document.baseURI);
+      const registration = await navigator.serviceWorker.register(new URL('sw.js', base));
       if (registration.waiting) {
         this.waiting = registration.waiting;
         this.callbacks.onUpdateAvailable();

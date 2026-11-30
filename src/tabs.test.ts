@@ -1,3 +1,4 @@
+import { EditorState } from '@codemirror/state';
 import { describe, expect, it } from 'vitest';
 import { TabManager } from './tabs';
 
@@ -51,6 +52,19 @@ describe('TabManager', () => {
     m.activate('b', true);
     expect(m.close('b')).toBe(true);
     expect(m.activePath).toBe('c');
+  });
+
+  it('keeps the editor state and pin when an active tab is renamed', () => {
+    const m = make();
+    m.open('src/a.ts', 'a.ts', { pinned: true });
+    const state = EditorState.create({ doc: 'const value = 1;' });
+    m.saveState('src/a.ts', state, 52);
+
+    m.rename('src/a.ts', 'src/b.ts', true);
+
+    expect(m.active).toMatchObject({ path: 'src/b.ts', name: 'b.ts', pinned: true, scrollTop: 52 });
+    expect(m.active?.state).toBe(state);
+    expect(m.serialize()).toEqual([{ path: 'src/b.ts', pinned: true }]);
   });
 
   it('does not close a dirty tab without force', () => {

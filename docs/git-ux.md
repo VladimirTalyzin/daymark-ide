@@ -1,4 +1,4 @@
-> **Статус:** MVP реализован в v0.1. Ветка `main` не двигается при Commit; Push обновляет ref. Токен сохраняется на устройстве. Diff открывается в основной области. GitHub-проекты редактируются через локальную working-copy overlay и коммитятся сразу. OAuth отложен: v1 использует PAT.
+> **Статус.** Commit создаёт объекты Git, а Push обновляет ветку. Diff открывается в основной области. В GitHub-проекте можно создать и переключить ветку. Правки, набор для следующего коммита и ожидающие Push коммиты хранятся отдельно для каждой ветки. Для входа используется PAT, который сохраняется на устройстве.
 >
 > Реализовано: `src/git/github.ts`, `src/git/controller.ts`, `src/git/diff.ts`, `src/git/storage.ts`, Git-панель и диалоги в `src/app.ts`, стили в `src/style.css`, тесты `src/git.test.ts`.
 
@@ -184,9 +184,9 @@ working tree (OPFS / File System Access / overlay)
 ```
 
 - Основная кнопка Push disabled, если pending = 0 или нет remote.
-- Стрелка открывает popover; если disabled — стрелка тоже disabled с tooltip.
+- Стрелка открывает список ожидающих коммитов. После отклонённого Push из этого меню можно перейти к сравнению веток.
 - Список: short SHA, message, relative time, files count; pending-коммиты только локальные (но объекты уже на GitHub).
-- Если remote ушёл вперёд: в popover баннер «Remote has new commits» + `Fetch & compare`; push заблокирован, обычный force push не делаем. Для пустого репозитория допускается один bootstrap-force.
+- Если GitHub отклоняет Push из-за новых коммитов, панель предлагает «Загрузить и сравнить». В сравнении видны счётчики коммитов в обеих ветках и ссылка на GitHub. Ожидающие коммиты можно опубликовать отдельной веткой.
 - После успеха: pending очищается, ahead = 0, toast с ссылкой на commit/branch.
 - `Push` не делает commit; staged/working tree не меняются.
 
@@ -200,7 +200,7 @@ working tree (OPFS / File System Access / overlay)
 | Есть staged, нет сообщения | disabled | по pending | «Add a commit message» |
 | Готово к commit | enabled | по pending | — |
 | Есть pending | disabled/по staged | enabled | «2 commits ahead» |
-| Remote ушёл вперёд | disabled | disabled | «Remote changed — fetch» |
+| Remote ушёл вперёд | по staged | disabled | «Загрузить и сравнить» |
 | Ошибка сети/токена | disabled | disabled | actionable error |
 
 ---
@@ -226,7 +226,7 @@ Popover по клику на repo chip:
 - Для GitHub-проекта remote берётся из открытого репозитория; для local/demo — задаётся вручную или через publish.
 - «Change remote»: URL + branch, «Test connection», проверка доступа.
 - «Open on GitHub» — обычная ссылка.
-- GitHub-проект открывается как рабочая копия: правки пишутся в overlay, а Commit отправляет их в выбранную ветку. Read-only-режим для GitHub больше не используется.
+- В GitHub-проекте меню «Ветки» показывает ветки репозитория. Создание ветки использует актуальный опубликованный коммит выбранной ветки. Переключение открывает её рабочую копию вместе с ранее сохранёнными правками.
 
 ### 4.2. Глобальный GitHub access
 
@@ -360,10 +360,9 @@ Popover по клику на repo chip:
 
 ### 7.5. Remote ушёл вперёд
 
-1. Push → 422.
-2. Баннер «Remote has new commits» + Fetch & compare.
-3. v1: push заблокирован, предлагаем push в новую ветку или отменить; merge/rebase — позже.
-4. Никакого force push по умолчанию.
+1. GitHub отклоняет Push, если удалённая ветка получила новые коммиты и истории разошлись.
+2. «Загрузить и сравнить» обновляет сведения о ветке и показывает, сколько коммитов есть с каждой стороны.
+3. «Опубликовать ожидающие коммиты в новой ветке» создаёт ветку на последнем коммите цепочки. После публикации доступна ссылка на новую ветку. Исходная рабочая копия и список ожидающих коммитов сохраняются для дальнейшего согласования.
 
 ---
 
@@ -393,7 +392,7 @@ Popover по клику на repo chip:
 
 - **Dangling commits**: объекты на GitHub, но не на ветке. Метаинформация в IndexedDB; при потере — коммит недостижим. Проверять `GET /git/commits/{sha}` при открытии; если 404 — очистить pending.
 - **GC**: GitHub может со временем собирать недостижимые объекты; pending лучше не держать месяцами; подсказывать push.
-- **Remote advanced**: 422; fetch; no force. Merge/rebase — later.
+- **Проверка удаления.** Для локальной папки удаление требует подтверждения, что файла нет на диске. Файлы, отфильтрованные из дерева, и ошибки чтения сами по себе не считаются удалением. GitHub-проект отмечает удаление явно, например для старого пути после переименования.
 - **Empty repo**: GitHub Git Data API возвращает `409 Git Repository is empty` даже на создание первого commit. Поэтому сначала создаётся временный `.gitkeep` через Contents API, затем root-commit заменяет его одним force-update; если ветка защищена — fallback-коммит поверх bootstrap.
 - **Branch protected**: 403/422; сообщение.
 - **Token scopes**: 401/403; ссылка на token settings.
@@ -418,7 +417,7 @@ Popover по клику на repo chip:
 | 1 | Git panel: remote chip, account/token, status tree, history, diff | готово |
 | 2 | Staging, .gitignore, Commit (dangling), Push, pending dropdown | готово |
 | 3 | Publish wizard (create/connect), initial commit | готово |
-| 4 | Working copy для GitHub-проектов — готово; branch switch, conflict UX | следующий этап |
+| 4 | Рабочая копия каждой ветки, создание и переключение веток, сравнение после отклонённого Push и публикация в новую ветку | готово |
 | 5 | OAuth через Worker, PR/reviews | later |
 
 **MVP для публикации Daymark:** этапы 1–3. Dogfood: открыть локальную папку Daymark, создать `.gitignore`, stage all, commit, push в новый репозиторий.
@@ -433,5 +432,5 @@ Popover по клику на repo chip:
 4. **OAuth:** v1 только PAT; OAuth через Worker — позже.
 5. **GitHub-проекты:** редактируются сразу через working-copy overlay и коммитятся — реализовано.
 6. **Publish:** создание нового репозитория и подключение существующего — реализовано.
-7. **Ветки/PR:** v1 только текущая ветка и push; ветки/PR позже.
+7. **Ветки.** Список, создание и переключение реализованы. PR и согласование историй через merge/rebase остаются в дорожной карте.
 8. **Discard changes** — не входит в MVP, следующий этап.

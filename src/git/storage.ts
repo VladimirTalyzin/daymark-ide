@@ -18,6 +18,7 @@ export interface PendingCommit {
   files: { path: string; status: 'added' | 'modified' | 'deleted' }[];
   /** Root commit used to replace a bootstrap commit on an empty repository. */
   force?: boolean;
+  bootstrapSha?: string;
 }
 
 function readJson<T>(key: string): T | null {
@@ -104,19 +105,45 @@ export function saveStaged(owner: string, repo: string, branch: string, staged: 
 
 /* ── Working-copy overlay for GitHub projects ─────────────────────── */
 
-function overlayKey(owner: string, repo: string): string {
-  return `daymark.git.overlay.${owner}/${repo}`;
+type WorkingCopyOverlay = Record<string, string | null>;
+
+function overlayKey(owner: string, repo: string, branch: string): string {
+  return `daymark.git.overlay.v2.${repoKey(owner.toLowerCase(), repo.toLowerCase(), branch)}`;
 }
 
-export function loadOverlay(owner: string, repo: string): Record<string, string> {
-  const value = readJson<Record<string, string>>(overlayKey(owner, repo));
-  return value && typeof value === 'object' ? value : {};
+export function loadOverlay(owner: string, repo: string, branch: string, legacyBranch?: string): WorkingCopyOverlay {
+  const key = overlayKey(owner, repo, branch);
+  const overlay = readJson<WorkingCopyOverlay>(key) ?? {};
+  if (branch !== legacyBranch) return overlay;
+
+  let legacyKey = `daymark.git.overlay.${owner}/${repo}`;
+  let legacy = readJson<WorkingCopyOverlay>(legacyKey);
+  try {
+    if (!legacy && !Object.keys(overlay).length) {
+      const legacyName = legacyKey.toLowerCase();
+      for (let index = 0; index < localStorage.length; index++) {
+        const candidate = localStorage.key(index);
+        if (candidate?.toLowerCase() !== legacyName) continue;
+        legacy = readJson<WorkingCopyOverlay>(candidate);
+        if (!legacy) continue;
+        legacyKey = candidate;
+        break;
+      }
+    }
+  } catch { return overlay; }
+  if (!legacy) return overlay;
+  const merged = { ...legacy, ...overlay };
+  try {
+    localStorage.setItem(key, JSON.stringify(merged));
+    localStorage.removeItem(legacyKey);
+  } catch { /* Preserve the legacy copy if migration cannot be saved. */ }
+  return merged;
 }
 
-export function writeOverlay(owner: string, repo: string, overlay: Record<string, string>): void {
-  writeJson(overlayKey(owner, repo), overlay);
+export function writeOverlay(owner: string, repo: string, branch: string, overlay: WorkingCopyOverlay): void {
+  localStorage.setItem(overlayKey(owner, repo, branch), JSON.stringify(overlay));
 }
 
-export function clearOverlay(owner: string, repo: string): void {
-  try { localStorage.removeItem(overlayKey(owner, repo)); } catch { /* ignore */ }
+export function clearOverlay(owner: string, repo: string, branch: string): void {
+  try { localStorage.removeItem(overlayKey(owner, repo, branch)); } catch { /* ignore */ }
 }

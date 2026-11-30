@@ -1,4 +1,6 @@
 import { copyFile, mkdir } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import { build } from 'vite';
 
 const fromHere = (path) => new URL(path, import.meta.url);
 await mkdir(fromHere('./dist/assets/'), { recursive: true });
@@ -12,3 +14,9 @@ const files = {
   '../docs/screenshot-light.png': './dist/assets/editor-light.png',
 };
 await Promise.all(Object.entries(files).map(([source, target]) => copyFile(fromHere(source), fromHere(target))));
+
+await build({
+  root: fileURLToPath(fromHere('../')),
+  base: './',
+  build: { outDir: fileURLToPath(fromHere('./dist/ide/')), emptyOutDir: true },
+});

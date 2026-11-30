@@ -61,27 +61,29 @@ Daymark IDE создаётся, чтобы у всех была быстрая �
 
 ## Status: v0.1
 
-This is the first working core. It already opens as a PWA, reads and writes GitHub repositories, publishes new repos, edits local folders, formats code, runs Python in the browser, and speaks English, Russian and Simplified Chinese. The server-side agent (LSP/DAP/terminal/SFTP) is the next step; its interface and connection point already exist in the Capability Center.
+The browser core opens as a PWA, edits local folders and GitHub repositories, formats code, and runs Python. The optional local agent adds project search, tests and diagnostics. Daymark ships in English, Russian and Simplified Chinese.
 
 ### What works
 
 - **Backend-free core.** Vite + vanilla TypeScript + CodeMirror 6; no Express or native modules at startup.
 - **Project dropdown at the top left.** Demo project, local folder through the File System Access API, GitHub repository by `owner/repo` or URL. The GitHub account is global and its token is saved on this device (classic PAT; see Security).
 - **Restore the last project on startup.** Daymark remembers the selected GitHub branch or local folder. If the browser requires renewed access to a folder, use **Reopen project**.
-- **Active project tree** with filtering, folders, language badges and the active file.
+- **Active project tree** with filtering, create and rename actions, and a refresh that reads the selected local folder again.
 - **Tabs.** Single click opens a preview (italic), double click opens a permanent tab. Pin protects a tab from auto-closing. When space runs out, the oldest unpinned tabs close automatically; dirty tabs are never closed silently.
-- **Editor.** Syntax highlighting for JS/TS, HTML, CSS, Python, PHP, JSON, Markdown, YAML; CodeMirror search and completion; `Ctrl/Cmd+S`; autosave for demo, local and GitHub working copies.
+- **Editor.** Syntax highlighting for JS/TS, HTML, CSS, Python, PHP, JSON, Markdown, YAML; CodeMirror search and completion; `Ctrl/Cmd+S`; autosave for demo, local and GitHub working copies. Pending edits are saved before switching projects or applying an app update. If a write fails, Daymark can keep a recoverable browser draft.
 - **Prettier.** `Ctrl/Cmd+Shift+F` for JS/TS, HTML, CSS, JSON, Markdown, YAML. Plugins load lazily in a separate chunk.
 - **GitHub read/write.** Tree through the Git Trees API, files through Blobs, editable GitHub working copies, commit and push through the Git Data API.
-- **Capability Center** (`Alt+4`). Cards follow the active file, then project markers such as `composer.json`, `pyproject.toml` and `tsconfig.json`. It offers syntax checking, browser Python execution, and local agent connection checks.
+- **Capability Center** (`Alt+4`). Cards follow the active file, then project markers such as `composer.json`, `pyproject.toml` and `tsconfig.json`. Enable diagnostics, browser Python or the local agent when needed.
 
 ![Capability Center](docs/screenshot-capabilities.png)
 
 - **Git panel** (`Alt+3`): per-project remote and branch, a Git-status tree with staging, `.gitignore`, commit composer, push split-button, history and diffs. Commit and Push are separate operations; pending commits survive reloads.
+- **GitHub branches.** Create or switch branches from the Git panel. Working copies and pending commits are stored by branch. If Push is rejected after the remote branch advances, fetch and compare the histories or publish your pending commits to a new branch.
 - **Publish to GitHub.** Create an empty repository, add the initial commit and push without leaving the editor. Connect an existing repository the same way.
 - **Diff in the main area.** Click a changed file to compare the working copy with local `HEAD`, `origin/<branch>`, or any commit from the picker.
 
-- **Python in the browser.** Pyodide is downloaded from a CDN on demand (~7 MB) and runs in a worker with a console.
+- **Python in the browser.** Open a `.py` file and choose **Run** (`Alt+8`) → **Current file** to run the editor's current text as a standalone script. Output goes to the console and **Stop Python** resets the worker. Pyodide loads from a CDN on demand.
+- **Optional local agent.** Search the contents of a local project (`Alt+2`) and run its tests, Ruff or PHPStan (`Alt+8`). View output as it arrives, cancel the command, and click results in **Problems** (`Alt+7`) to open the file. [Agent setup](docs/agent.md)
 - **Command palette** (`Ctrl/Cmd+K`): commands, project files, quick actions.
 - **PWA.** Manifest, service worker, shell cache, offline mode, install button, update notice.
 - **Panels pinned to the edges.** Every extra window opens and closes from a fixed icon on the left, right or bottom edge. Panels take no space until opened.
@@ -90,8 +92,8 @@ This is the first working core. It already opens as a PWA, reads and writes GitH
 
 ### Not there yet
 
-- Local/Remote agent v0: LSP, DAP, PTY, SFTP, real Python/PHP runtimes and debugging.
-- Branch switching, merge/rebase/conflict resolution, pull requests and org repository creation.
+- Language servers, debugging, interactive terminal, SFTP and a remote agent.
+- Merge/rebase with conflict resolution, pull requests and org repository creation.
 - OAuth browser sign-in. v0.1 uses a personal access token; OAuth needs a small token-exchange service.
 - PHP and Jupyter runtimes in the browser.
 - Tauri shell and one-click sidecar.
@@ -109,13 +111,13 @@ npm run typecheck
 
 Use `npm run build` and `npm run preview` to test PWA installation and the service worker.
 
-Run `node website/build.mjs` to generate the project website in `website/dist`.
+Run `node website/build.mjs` to generate the project website in `website/dist`, including the browser IDE under `ide/`. Serve the entire directory over HTTPS or localhost. **Try Daymark** opens the demo directly.
 
 ## Optional tools
 
 Open **Capabilities** (`Alt+4`) and enable the syntax checker for your language. Daymark checks the active file as you edit and underlines syntax errors in the editor. Click the error count in the editor’s upper-right corner to open **Problems** (`Alt+7`). Select a result there or click a red marker on the editor scrollbar to jump to the error. The source stays in the browser. JavaScript, JSX, TypeScript and TSX use the editor’s grammar. PHP loads a separate PHP parser, and Python loads CPython through Pyodide to compile the file for syntax diagnostics.
 
-An enabled tool lasts for the current session. Select **Load on startup** on a card to restore that tool after the editor opens. The local agent’s startup option checks whether it is already running. Browser Python runs on demand in a separate worker from its syntax checker.
+An enabled tool lasts for the current session. Select **Load on startup** on a card to restore that tool after the editor opens. The local agent can reconnect in the same browser tab after reload if you opt in and the same local folder and agent are still available. Browser Python runs on demand in a separate worker from its syntax checker.
 
 **TypeScript types (tsc)** is off by default and supports **Load on startup**. The checker loads the TypeScript 6.0.3 compiler and its standard type definitions in a worker. It follows `tsconfig.json` and project references, uses compiler defaults when no configuration is present and runs in `noEmit` mode. **Problems** groups project diagnostics by file. `F2` and `Shift+F2` move between errors in the current file.
 
@@ -184,7 +186,7 @@ Daymark Core (static PWA)
     ├─ Syntax checks: editor grammars, PHP parser worker, CPython compile worker
     ├─ TypeScript project check: compiler worker
     ├─ Browser runtimes: Pyodide worker, PHP and Jupyter planned
-    ├─ AgentCapability: local/remote FastAPI agent (next step)
+    ├─ Local agent: optional Node.js process for project search and tools
     └─ Integration: GitHub REST
 ```
 
@@ -215,20 +217,20 @@ CJK fallbacks are deliberately placed after the system UI fonts, so Cyrillic and
 
 ## Performance budget
 
-- JS core: ~213 KB gzip (main chunk). CSS: ~12 KB gzip.
+- JS core: ~224 KB gzip (main chunk). CSS: ~12 KB gzip.
 - Prettier and language packs are separate lazy chunks, never on the first screen.
-- Local production preview: ~0.2 s to the first tabs; on 4G it depends on the network and CDN.
+- Measure startup from navigation to the first editable file in the production preview. A cold launch without autoload should make no requests for optional tools.
 - Optional tools load after a user action or after the first paint when autoload is enabled.
 
 ## Roadmap
 
-1. **Agent v0.** Python/FastAPI + WebSocket, `uvx daymark-agent`, FS/run/LSP; connected from the Capability Center.
-2. **DAP + PTY + SFTP.** debugpy/xdebug, terminal, server uploads.
-3. **Git depth.** Branch switching, fetch/merge/rebase, conflict UI, pull requests, org repositories.
+1. **Language servers.** Connect an LSP server for project-aware navigation and completion.
+2. **Debugging, terminal and SFTP.** Build on the optional agent.
+3. **Git depth.** Merge/rebase, conflict resolution, pull requests, org repositories.
 4. **PHP/Jupyter.** php-wasm and a cell-based notebook.
 5. **Tauri.** A sidecar started on demand for one-click power and offline work.
 
-Tools that fit the Capability Center include Python linting with Ruff, PHP static analysis with PHPStan, and project test runners through the local agent. Each tool can load independently and use the project’s own configuration once enabled.
+Ruff, PHPStan and project test runners use the local installation and configuration. See [agent setup and supported commands](docs/agent.md).
 
 [Git panel UX and architecture](docs/git-ux.md)
 

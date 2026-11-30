@@ -90,6 +90,7 @@ h1 { font-size: clamp(2.8rem, 8.1vw, 6.1rem); font-weight: 790; }
 h1 em { color: var(--accent); font-style: normal; }
 :lang(zh-CN) h1, :lang(zh-CN) .section-intro h2, :lang(zh-CN) .community h2 { letter-spacing: -0.02em; }
 .hero-copy p { max-width: 36rem; margin: 1.35rem auto 1.7rem; color: var(--muted); font-size: clamp(1rem, 2vw, 1.25rem); text-wrap: pretty; }
+.hero-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: .7rem; }
 .button { display: inline-flex; justify-content: center; align-items: center; min-height: 3rem; padding: 0.66rem 1.2rem; border: 1px solid transparent; border-radius: 9px; color: var(--text); font-weight: 690; text-decoration: none; text-align: center; }
 .button.primary { color: var(--button-text); background: var(--button); }
 .button.primary:hover { background: var(--button-hover); }

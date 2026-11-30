@@ -47,10 +47,18 @@ export interface ProjectSource extends ProjectMeta {
   readFile(path: string, signal?: AbortSignal): Promise<string>;
   writeFile?(path: string, content: string): Promise<void>;
   createFile?(path: string, content: string): Promise<void>;
+  renameFile?(from: string, to: string): Promise<void>;
+  refresh?(): Promise<void>;
+  refreshWorkingCopy?(): void;
+  fileExists?(path: string): Promise<boolean>;
+  revealFile?(path: string): Promise<boolean>;
   /** The selected folder, also used to read optional dependencies outside the index. */
   readonly localDirectory?: ProjectDirectoryHandle;
   /** Paths changed in a local working-copy overlay (GitHub projects). */
   modifiedPaths?(): Set<string>;
+  removedPaths?(): ReadonlySet<string>;
+  /** The previous, repository-wide identifier on the branch that inherits its history. */
+  legacyStorageId?: string;
   readOnly?: boolean;
 }
 

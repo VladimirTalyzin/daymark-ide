@@ -1,4 +1,4 @@
-type PythonRequest = { id: number; code: string };
+export type PythonRequest = { id: number; code: string; path?: string };
 
 export type PythonResponse =
   | { type: 'ready'; version: string }
@@ -37,11 +37,11 @@ export class PythonRunner {
     this.startupTimeout = setTimeout(() => this.dispose(new Error('Python initialization timed out')), 60_000);
   }
 
-  run(code: string): Promise<void> {
+  run(code: string, path?: string): Promise<void> {
     if (this.failure) return Promise.reject(this.failure);
     return new Promise((resolve, reject) => {
       const id = ++this.requestId;
-      this.worker.postMessage({ id, code } satisfies PythonRequest);
+      this.worker.postMessage({ id, code, path } satisfies PythonRequest);
       this.requests.set(id, { resolve, reject });
     });
   }

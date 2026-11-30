@@ -9,6 +9,8 @@ import { isTypeScriptInput } from './services/project-typescript-paths';
 import type { ProjectTypeDiagnostic } from './services/project-typescript';
 import type { SyntaxIssue } from './services/syntax';
 import { PwaController } from './services/pwa';
+import { WorkspaceDrafts } from './services/workspace-drafts';
+import type { AgentDiagnostic, AgentTool, AgentWorkspace, LocalAgentClient } from './services/agent';
 import { ThemeController, type ThemeMode } from './theme';
 import { i18n, t, LOCALE_LABELS, LOCALE_SHORT, type LanguageMode, type Locale, type MessageKey } from './i18n';
 import { canFormat, formatSource } from './services/format';
@@ -51,6 +53,19 @@ interface ProjectTypeResult {
   byPath: Map<string, ProjectTypeDiagnostic[]>;
   skipped: string[];
 }
+
+interface AgentConnection {
+  client: LocalAgentClient;
+  workspace: AgentWorkspace;
+  token: string;
+}
+
+const AGENT_RECONNECT = 'daymark.agent.reconnect';
+const AGENT_TOOLS: { id: AgentTool; title: MessageKey; note: MessageKey; icon: string }[] = [
+  { id: 'tests', title: 'agent.runTests', note: 'agent.testsNote', icon: 'play' },
+  { id: 'ruff', title: 'agent.runRuff', note: 'agent.checkNote', icon: 'python' },
+  { id: 'phpstan', title: 'agent.runPhpstan', note: 'agent.checkNote', icon: 'code' },
+];
 
 interface Els {
   titlebar: HTMLElement;
@@ -141,6 +156,17 @@ export class App {
   private projectTypeResult: ProjectTypeResult | null = null;
   private projectTypeError = '';
   private saveTimers = new Map<string, number>();
+  private readonly drafts = new WorkspaceDrafts();
+  private readonly saveJobs = new Map<Tab, Promise<void>>();
+  private readonly previewDemo = new URLSearchParams(location.search).has('demo');
+  private localAgent: AgentConnection | null = null;
+  private agentConnect: AbortController | null = null;
+  private agentRun: AbortController | null = null;
+  private agentOutput: { text: string; kind: 'out' | 'err' | 'sys' }[] = [];
+  private agentDiagnostics = new Map<AgentTool, AgentDiagnostic[]>();
+  private agentSearch: AbortController | null = null;
+  private contentSearch = false;
+  private searchText = '';
   private statusTimer: number | undefined;
   private tabObserver: ResizeObserver | null = null;
   private persistedTabs = '';
@@ -202,7 +228,7 @@ export class App {
     this.els.toastHost = h('div', { class: 'toast-host' });
     this.overlay.append(this.els.toastHost);
 
-    this.projects = new ProjectManager((project) => this.onProjectOpened(project));
+    this.projects = new ProjectManager((project) => this.onProjectOpened(project), () => this.preserveWork());
     this.projects.setToken(this.githubToken ?? '');
     if (this.githubToken) void this.refreshGitHubUser();
     this.tabs = new TabManager({
@@ -232,7 +258,7 @@ export class App {
       },
       onUpdateAvailable: () => {
         this.state.updateAvailable = true;
-        this.showToast(t('toast.updateAvailable'), 'info', { label: t('common.update'), run: () => this.pwa.applyUpdate() });
+        this.showToast(t('toast.updateAvailable'), 'info', { label: t('common.update'), run: () => void this.applyAvailableUpdate() });
       },
       onOnlineChange: (online) => {
         this.state.online = online;
@@ -253,7 +279,16 @@ export class App {
     this.bindTabResize();
     this.renderAll();
     requestAnimationFrame(() => requestAnimationFrame(() => this.capabilities.enableAutoloaded()));
+    if (this.previewDemo) {
+      await this.projects.openDemoPreview();
+      const url = new URL(location.href);
+      url.searchParams.delete('demo');
+      history.replaceState(history.state, '', url);
+      this.showDemoGuide();
+      return;
+    }
     const unavailable = await this.projects.restoreLast();
+    requestAnimationFrame(() => requestAnimationFrame(() => void this.restoreAgent()));
     if (unavailable && !this.state.project) {
       this.unavailableProject = unavailable;
       this.renderWelcome();
@@ -956,11 +991,16 @@ export class App {
     this.closePopover();
     this.unavailableProject = null;
     this.state.project = project;
+    this.contentSearch = false;
+    this.searchText = '';
+    this.clearAgent();
     this.scheduleProjectTypeCheck(0, true);
     this.git = null;
     this.gitLoading = false;
     this.gitError = '';
     this.gitMessage = '';
+    this.gitBusy = '';
+    this.closeGitDialog();
     this.gitView = 'changes';
     this.gitCollapsed = new Set();
     this.gitHistoryLoading = false;
@@ -980,7 +1020,7 @@ export class App {
     this.renderTitlebar();
     if (this.state.leftPanel === 'git') this.renderGitPanel();
 
-    const saved = this.loadTabs(project.id);
+    const saved = this.loadTabs(project.id, project.legacyStorageId);
     const valid = saved.tabs.filter((item) => project.files.includes(item.path));
     if (valid.length) {
       this.tabs.restore(valid, saved.active);
@@ -1009,9 +1049,28 @@ export class App {
     }
   }
 
-  private loadTabs(projectId: string): { tabs: { path: string; pinned: boolean }[]; active: string | null } {
+  private showDemoGuide(): void {
+    const guide = h('div', { class: 'toast info' },
+      h('span', { class: 'toast-icon', html: icon('info', 15) }),
+      h('span', { class: 'toast-text', text: t('demo.try') }),
+      h('button', { class: 'toast-action', text: t('demo.openPython'), onclick: () => {
+        guide.remove();
+        if (this.state.project?.kind !== 'demo') return;
+        const path = 'scripts/hello.py';
+        if (!this.state.project.files.includes(path)) return;
+        this.expandTo(path);
+        void this.openFile(path, false);
+        this.openPanel('run');
+      } }),
+      h('button', { class: 'toast-close', 'aria-label': t('common.close'), onclick: () => guide.remove() }, icon('close', 13)),
+    );
+    this.els.toastHost.append(guide);
+  }
+
+  private loadTabs(projectId: string, legacyId?: string): { tabs: { path: string; pinned: boolean }[]; active: string | null } {
     try {
-      const raw = localStorage.getItem(`daymark.tabs.${projectId}`);
+      const raw = localStorage.getItem(`daymark.tabs.${projectId}`)
+        ?? (legacyId ? localStorage.getItem(`daymark.tabs.${legacyId}`) : null);
       if (!raw) return { tabs: [], active: null };
       const data = JSON.parse(raw) as { tabs?: { path?: string; pinned?: boolean }[]; active?: string | null };
       return {
@@ -1134,8 +1193,27 @@ export class App {
     }
     this.els.editorWrap.classList.add('has-tab');
     if (this.editor.activeTab === tab) return;
-    this.editorLoad = this.editor.show(tab, project).then(() => {
+    let recovered = false;
+    const read = async () => {
+      const draftPromise = this.drafts.read(project.id, tab.path).catch(() => undefined);
+      const [draft, stored] = await Promise.all([draftPromise, project.readFile(tab.path).then(
+        (text) => ({ ok: true as const, text }),
+        (error: unknown) => ({ ok: false as const, error }),
+      )]);
+      if (draft !== undefined && (!stored.ok || draft !== stored.text)) {
+        recovered = true;
+        return draft;
+      }
+      if (draft !== undefined) void this.drafts.clear(project.id, tab.path).catch(() => undefined);
+      if (stored.ok) return stored.text;
+      throw stored.error;
+    };
+    this.editorLoad = this.editor.show(tab, project, read).then(() => {
       if (this.tabs.active !== tab) return;
+      if (recovered && this.editor.isShowing(tab)) {
+        this.tabs.setDirty(tab.path, true);
+        this.showToast(t('tabs.draftRecovered', { file: tab.name }), 'info');
+      }
       this.scheduleOutline();
       this.scheduleSyntaxCheck();
       this.applyEditorDiagnostics();
@@ -1151,51 +1229,125 @@ export class App {
   }
 
   private async closeTab(path: string): Promise<void> {
+    const project = this.state.project;
     const tab = this.tabs.tabs.find((item) => item.path === path);
     if (!tab) return;
     if (tab.dirty) {
       await this.saveTab(tab, true);
       if (tab.dirty && !window.confirm(t('tabs.confirmClose', { file: tab.name }))) return;
+      if (project && tab.dirty && !await this.discardDrafts(project, [tab])) return;
     }
+    if (this.state.project !== project) return;
     this.tabs.close(path, true);
     if (!this.tabs.tabs.length) this.editor.focus();
   }
 
   private async closeOtherTabs(path: string): Promise<void> {
+    const project = this.state.project;
     const keep = this.tabs.tabs.find((tab) => tab.path === path);
     if (!keep) return;
     let dirty = this.tabs.tabs.filter((tab) => tab.path !== path && tab.dirty);
     for (const tab of dirty) await this.saveTab(tab, true);
     dirty = dirty.filter((tab) => tab.dirty);
     if (dirty.length && !window.confirm(t('tabs.confirmCloseOthers', { files: dirty.map((tab) => tab.name).join(', ') }))) return;
+    if (project && !await this.discardDrafts(project, dirty)) return;
+    if (this.state.project !== project) return;
     this.tabs.closeOthers(path);
   }
 
   private async closeAllTabs(): Promise<void> {
+    const project = this.state.project;
     let dirty = this.tabs.tabs.filter((tab) => tab.dirty);
     for (const tab of dirty) await this.saveTab(tab, true);
     dirty = dirty.filter((tab) => tab.dirty);
     if (dirty.length && !window.confirm(t('tabs.confirmCloseAll', { files: dirty.map((tab) => tab.name).join(', ') }))) return;
+    if (project && !await this.discardDrafts(project, dirty)) return;
+    if (this.state.project !== project) return;
     this.tabs.closeAll();
   }
 
-  private async saveTab(tab: Tab, silent: boolean): Promise<void> {
-    const project = this.state.project;
-    if (!project) return;
-    if (!project.writeFile || project.readOnly) {
-      if (!silent) this.showToast(t('git.github'), 'info');
-      return;
-    }
+  private async discardDrafts(project: ProjectSource, tabs: Tab[]): Promise<boolean> {
     try {
-      const value = this.editor.isShowing(tab) ? this.editor.getValue() : tab.state?.doc.toString();
-      if (value === undefined) return;
-      await project.writeFile(tab.path, value);
-      this.tabs.setDirty(tab.path, false);
+      await Promise.all(tabs.map((tab) => this.drafts.clear(project.id, tab.path)));
+      return true;
+    } catch {
+      this.showToast(t('tabs.draftStorageError'), 'error');
+      return false;
+    }
+  }
+
+  private tabText(tab: Tab): string | undefined {
+    return this.editor.isShowing(tab) ? this.editor.getValue() : tab.state?.doc.toString();
+  }
+
+  private saveTab(tab: Tab, silent: boolean): Promise<void> {
+    const project = this.state.project;
+    if (!project?.writeFile || project.readOnly) return Promise.resolve();
+    const previous = this.saveJobs.get(tab) ?? Promise.resolve();
+    const task = previous.then(() => this.writeTab(project, tab, silent));
+    this.saveJobs.set(tab, task);
+    return task.finally(() => {
+      if (this.saveJobs.get(tab) === task) this.saveJobs.delete(tab);
+    });
+  }
+
+  private async writeTab(project: ProjectSource, tab: Tab, silent: boolean): Promise<void> {
+    if (this.state.project !== project || !this.tabs.tabs.includes(tab)) return;
+    const path = tab.path;
+    const value = this.tabText(tab);
+    if (value === undefined) return;
+    try {
+      await project.writeFile?.(path, value);
+      if (this.state.project !== project || tab.path !== path || !this.tabs.tabs.includes(tab)) return;
+      const saved = this.tabText(tab) === value;
+      if (saved) {
+        this.tabs.setDirty(path, false);
+        await this.drafts.clear(project.id, path).catch(() => undefined);
+      }
       void this.refreshGitStatus();
-      if (!silent) {
+      if (!silent && saved) {
         this.setStatus(t('status.saved', { file: tab.name }), 'success');
         this.showToast(t('status.saved', { file: tab.name }), 'success');
       }
+    } catch (error) {
+      this.showToast(error instanceof Error ? error.message : String(error), 'error');
+      if (tab.dirty && this.state.project === project) {
+        await this.drafts.record(project.id, new Map([[path, this.tabText(tab) ?? value]])).catch(() => undefined);
+      }
+    }
+  }
+
+  private async preserveWork(): Promise<void> {
+    const project = this.state.project;
+    if (!project) return;
+    await this.flushDirty();
+    // Edits can arrive while file system writes or the draft transaction are pending.
+    for (;;) {
+      const dirty = this.tabs.tabs.filter((tab) => tab.dirty);
+      if (!dirty.length) break;
+      const snapshot = new Map<string, string>();
+      for (const tab of dirty) {
+        const value = this.tabText(tab);
+        if (value === undefined) throw new Error(t('tabs.draftStorageError'));
+        snapshot.set(tab.path, value);
+      }
+      try {
+        await this.drafts.record(project.id, snapshot);
+      } catch {
+        throw new Error(t('tabs.draftStorageError'));
+      }
+      if (this.tabs.tabs.every((tab) => !tab.dirty || snapshot.get(tab.path) === this.tabText(tab))) {
+        this.showToast(t('tabs.draftPreserved', { count: snapshot.size }), 'info');
+        break;
+      }
+    }
+    this.saveTabsNow();
+  }
+
+  private async applyAvailableUpdate(): Promise<void> {
+    try {
+      await this.preserveWork();
+      this.pwa.applyUpdate();
     } catch (error) {
       this.showToast(error instanceof Error ? error.message : String(error), 'error');
     }
@@ -1299,6 +1451,10 @@ export class App {
 
   private renderFilesPanel(body: HTMLElement, actions: HTMLElement): void {
     clear(actions);
+    const project = this.state.project;
+    if (project?.createFile && !project.readOnly) {
+      actions.append(this.iconButton('plus', t('tree.newFile'), () => this.openFilePathDialog(project)));
+    }
     actions.append(
       this.iconButton('chevron-up', t('tree.collapseAll'), () => {
         this.state.treeExpanded = new Set(['']);
@@ -1308,7 +1464,6 @@ export class App {
     );
     clear(body);
     body.classList.add('panel-body-files');
-    const project = this.state.project;
     if (!project) {
       body.append(this.emptyState('folder', t('tree.noProjectTitle'), t('tree.noProjectText')));
       return;
@@ -1324,7 +1479,7 @@ export class App {
       this.state.searchQuery = filter.value;
       this.drawTree(treeHost, project.tree, filter.value);
     });
-    this.drawTree(treeHost, project.tree, '');
+    this.drawTree(treeHost, project.tree, filter.value);
     const active = treeHost.querySelector<HTMLElement>('.tree-row.active');
     active?.scrollIntoView({ block: 'nearest' });
   }
@@ -1355,6 +1510,7 @@ export class App {
               else this.state.treeExpanded.add(child.path);
               this.renderTree();
             },
+            oncontextmenu: (event: MouseEvent) => this.showTreeContext(event, child.path, true),
           },
             h('span', { class: 'tree-chevron', html: icon(expanded ? 'chevron-down' : 'chevron-right', 13) }),
             h('span', { class: 'tree-folder', html: icon(expanded ? 'folder-open' : 'folder', 16) }),
@@ -1388,13 +1544,77 @@ export class App {
     host.append(rows);
   }
 
-  private showTreeContext(event: MouseEvent, path: string): void {
+  private showTreeContext(event: MouseEvent, path: string, folder = false): void {
     event.preventDefault();
-    this.showContextMenu(event.clientX, event.clientY, [
+    const project = this.state.project;
+    if (!project) return;
+    const actions: MenuAction[] = folder ? [] : [
       { label: t('tree.open'), icon: 'file', run: () => void this.openFile(path, false) },
       { label: t('tree.openPreview'), icon: 'file-code', run: () => void this.openFile(path, true) },
-      { label: t('tree.copyPath'), icon: 'copy', run: () => void this.copyText(path) },
-    ]);
+    ];
+    if (folder && project.createFile && !project.readOnly) {
+      actions.push({ label: t('tree.newFile'), icon: 'plus', run: () => this.openFilePathDialog(project, `${path}/`) });
+    }
+    if (!folder && project.renameFile && !project.readOnly) {
+      actions.push({ label: t('tree.renameFile'), icon: 'file-code', run: () => this.openFilePathDialog(project, path, path) });
+    }
+    actions.push({ label: t('tree.copyPath'), icon: 'copy', run: () => void this.copyText(path) });
+    this.showContextMenu(event.clientX, event.clientY, actions);
+  }
+
+  private openFilePathDialog(project: ProjectSource, initialPath = '', previousPath?: string): void {
+    const title = t(previousPath ? 'tree.renameFile' : 'tree.newFile');
+    this.openGitModal(title, (body) => {
+      const input = h('input', { class: 'field-input', value: initialPath, autocomplete: 'off', required: true });
+      const error = h('div', { class: 'form-error', role: 'alert', hidden: true });
+      const submit = h('button', { class: 'btn btn-primary', type: 'submit', text: title });
+      const form = h('form', { class: 'git-form' },
+        h('label', { class: 'field' }, h('span', { text: t('tree.filePath') }), input),
+        error,
+        h('div', { class: 'git-modal-actions' }, submit),
+      );
+      form.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        if (submit.disabled || this.state.project !== project) return;
+        const dialog = this.gitDialog;
+        const path = input.value.trim();
+        if (path === previousPath) { this.closeGitDialog(); return; }
+        submit.disabled = true;
+        error.hidden = true;
+        try {
+          if (this.tabs.tabs.some((tab) => tab.path === path) || project.files.includes(path)) {
+            throw new Error(t('tree.fileExists', { path }));
+          }
+          if (previousPath) {
+            const tab = this.tabs.tabs.find((item) => item.path === previousPath);
+            if (tab?.dirty) await this.flushDirty();
+            if (this.state.project !== project || this.gitDialog !== dialog) return;
+            if (tab?.dirty) throw new Error(t('tree.renameDirty', { file: tab.name }));
+            await project.renameFile?.(previousPath, path);
+          } else {
+            await project.createFile?.(path, '');
+          }
+          if (this.state.project !== project) return;
+          if (this.gitDialog === dialog) this.closeGitDialog();
+          this.state.searchQuery = '';
+          this.expandTo(path);
+          if (previousPath) this.tabs.rename(previousPath, path, extname(path) === extname(previousPath));
+          else await this.openFile(path, false);
+          this.renderTree();
+          this.scheduleProjectTypeCheck(0, true);
+          await this.refreshGitStatus();
+        } catch (reason) {
+          error.textContent = reason instanceof Error ? reason.message : String(reason);
+          error.hidden = false;
+          submit.disabled = false;
+        }
+      });
+      body.append(form);
+      queueMicrotask(() => {
+        input.focus();
+        if (previousPath) input.setSelectionRange(initialPath.lastIndexOf('/') + 1, initialPath.length);
+      });
+    });
   }
 
   private async refreshProject(): Promise<void> {
@@ -1409,8 +1629,16 @@ export class App {
       }
       return;
     }
-    this.renderTree();
-    this.showToast(t('tree.refreshed'), 'success');
+    try {
+      await project.refresh?.();
+      if (this.state.project !== project) return;
+      this.renderTree();
+      this.scheduleProjectTypeCheck(0, true);
+      this.showToast(t('tree.refreshed'), 'success');
+      await this.refreshGitStatus();
+    } catch (error) {
+      this.showToast(error instanceof Error ? error.message : String(error), 'error');
+    }
   }
 
   private iconButton(iconName: string, title: string, run: () => void): HTMLButtonElement {
@@ -1640,21 +1868,49 @@ export class App {
   }
 
   private renderSearchPanel(body: HTMLElement): void {
+    this.agentSearch?.abort();
+    this.agentSearch = null;
     clear(body);
     const project = this.state.project;
     if (!project) {
       body.append(this.emptyState('search', t('search.noProjectTitle'), t('search.noProjectText')));
       return;
     }
-    const input = h('input', { class: 'tree-filter', placeholder: t('search.placeholder'), autofocus: true });
+    if (project.kind === 'local') {
+      body.append(h('div', { class: 'search-modes' },
+        ...(['search.names', 'search.contents'] as const).map((key, index) => h('button', {
+          class: 'btn btn-ghost small', 'aria-pressed': String(this.contentSearch === Boolean(index)),
+          onclick: () => {
+            if (this.contentSearch === Boolean(index)) return;
+            this.contentSearch = Boolean(index);
+            this.renderSearchPanel(body);
+          },
+        }, t(key))),
+      ));
+    }
+    if (this.contentSearch && !this.localAgent) {
+      body.append(h('div', { class: 'panel-note', text: t('search.contentsNeedAgent') }),
+        h('div', { class: 'search-modes' },
+          h('button', { class: 'btn btn-primary small', onclick: () => this.openAgentDialog() }, t('agent.connect')),
+        ));
+      return;
+    }
+
+    const input = h('input', {
+      class: 'tree-filter', value: this.searchText, autofocus: true,
+      placeholder: t(this.contentSearch ? 'search.contentsPrompt' : 'search.placeholder'),
+    });
     const results = h('div', { class: 'search-results' });
     body.append(
-      h('div', { class: 'panel-note', text: t('search.note') }),
       h('label', { class: 'tree-filter-wrap' }, h('span', { html: icon('search', 13) }), input),
       results,
     );
     const draw = (query: string) => {
       clear(results);
+      if (this.contentSearch) {
+        this.queueAgentSearch(query, results);
+        return;
+      }
       const q = query.trim().toLowerCase();
       if (!q) {
         results.append(h('div', { class: 'search-hint', text: t('search.hint', { count: project.files.length }) }));
@@ -1677,9 +1933,46 @@ export class App {
         ));
       }
     };
-    input.addEventListener('input', () => draw(input.value));
-    draw('');
+    input.addEventListener('input', () => {
+      this.searchText = input.value;
+      draw(this.searchText);
+    });
+    draw(this.searchText);
     setTimeout(() => input.focus(), 40);
+  }
+
+  private queueAgentSearch(query: string, host: HTMLElement): void {
+    this.agentSearch?.abort();
+    const agent = this.localAgent;
+    if (!agent || !query.trim()) return;
+    const controller = new AbortController();
+    this.agentSearch = controller;
+    host.append(h('div', { class: 'search-hint', role: 'status', text: t('search.contentsPending') }));
+    const timer = window.setTimeout(() => void this.renderAgentSearch(agent.client, query, host, controller.signal), 250);
+    controller.signal.addEventListener('abort', () => window.clearTimeout(timer), { once: true });
+  }
+
+  private async renderAgentSearch(client: LocalAgentClient, query: string, host: HTMLElement, signal: AbortSignal): Promise<void> {
+    try {
+      const result = await client.search(query, signal);
+      if (signal.aborted || !host.isConnected) return;
+      clear(host);
+      if (!result.matches.length) host.append(h('div', { class: 'search-hint', text: t('search.noMatches') }));
+      for (const match of result.matches) {
+        host.append(h('button', {
+          class: 'search-result search-text-result', title: `${match.path}:${match.line}:${match.column}`,
+          onclick: () => void this.goToProjectProblem(match.path, match.line, match.column),
+        }, h('span', { class: 'search-result-copy' },
+          h('span', { class: 'search-result-name', text: `${match.path}:${match.line}` }),
+          h('span', { class: 'search-result-path', text: match.text }),
+        )));
+      }
+      if (result.truncated) host.append(h('div', { class: 'search-hint', text: t('search.contentsTruncated') }));
+    } catch (error) {
+      if (signal.aborted || !host.isConnected) return;
+      clear(host);
+      host.append(h('div', { class: 'search-hint', role: 'status', text: error instanceof Error ? error.message : String(error) }));
+    }
   }
 
   /* ── Git panel ────────────────────────────────────────────────── */
@@ -1783,7 +2076,13 @@ export class App {
     }
     body.append(this.renderGitToolbar());
     const scroll = h('div', { class: 'git-scroll' });
-    if (this.gitError) {
+    if (this.git.pushBlocked) {
+      scroll.append(h('div', { class: 'form-error git-error' },
+        h('div', { text: t('git.error.conflict') }),
+        h('button', { class: 'btn btn-ghost small', disabled: Boolean(this.gitBusy), onclick: () => this.openGitComparison() }, t('git.fetchCompare')),
+      ));
+    }
+    if (this.gitError && (!this.git.pushBlocked || this.gitError !== t('git.error.conflict'))) {
       scroll.append(h('div', { class: 'form-error git-error' }, this.gitError));
     }
     if (this.gitView === 'history') this.renderGitHistory(scroll);
@@ -1832,11 +2131,14 @@ export class App {
     }, h('span', { html: icon('plus', 13) }), h('span', { text: t('git.stageAll') }), h('span', { class: 'gp-count', text: String(unstaged) }));
     const ignore = h('button', { class: 'gp-tool icon-only', title: t('git.createGitignore'), onclick: (event: MouseEvent) => this.showGitignoreMenu(event) }, h('span', { html: icon('file', 14) }));
     const refresh = h('button', { class: 'gp-tool icon-only', title: t('git.refresh'), onclick: () => void this.refreshGit() }, h('span', { html: icon('refresh', 14) }));
+    const branches = git.canSwitchBranches
+      ? h('button', { class: 'gp-tool icon-only', title: t('git.branches'), 'aria-label': t('git.branches'), disabled: Boolean(this.gitBusy), onclick: () => this.openGitBranches() }, h('span', { html: icon('git-branch', 14) }))
+      : null;
     const changes = h('button', { class: `gp-view${this.gitView === 'changes' ? ' active' : ''}`, text: t('git.changes'), onclick: () => { this.gitView = 'changes'; this.renderGitPanel(); } });
     const history = h('button', { class: `gp-view${this.gitView === 'history' ? ' active' : ''}`, text: t('git.history'), onclick: () => { this.gitView = 'history'; this.renderGitPanel(); void this.loadGitHistory(); } });
     const more = h('button', { class: 'gp-tool icon-only', title: t('tabs.actions'), onclick: (event: MouseEvent) => this.showGitMoreMenu(event) }, h('span', { html: icon('more', 14) }));
     return h('div', { class: 'gp-toolbar' },
-      h('div', { class: 'gp-toolbar-main' }, stageAll, ignore, refresh),
+      h('div', { class: 'gp-toolbar-main' }, stageAll, ignore, refresh, branches),
       h('div', { class: 'gp-toolbar-side' }, h('div', { class: 'gp-view-switch' }, changes, history), more),
     );
   }
@@ -2031,7 +2333,7 @@ export class App {
     const arrow = composer.querySelector<HTMLButtonElement>('.gp-push-arrow');
     if (commit) commit.disabled = busy || !git.remote || !this.githubToken || !git.stagedCount || !message.trim();
     if (push) push.disabled = busy || !git.canPush;
-    if (arrow) arrow.disabled = busy || !git.canPush;
+    if (arrow) arrow.disabled = busy || !git.pending.length;
     const hint = composer.querySelector<HTMLElement>('.gp-hint');
     if (hint) hint.textContent = this.gitCommitHint();
   }
@@ -2061,23 +2363,30 @@ export class App {
   }
 
   private async stageAllGit(): Promise<void> {
-    if (!this.git) return;
-    await this.flushDirty();
-    await this.git.refreshStatus();
-    const count = this.git.stageAll();
-    this.renderGitPanel();
-    if (count) this.setStatus(t('git.commitCount', { count }), 'info');
+    const git = this.git;
+    if (!git || this.gitBusy) return;
+    try {
+      if (!(await this.flushDirty()) || this.git !== git) return;
+      await git.refreshStatus();
+      if (this.git !== git) return;
+      const count = git.stageAll();
+      this.renderGitPanel();
+      if (count) this.setStatus(t('git.commitCount', { count }), 'info');
+    } catch (error) {
+      if (this.git === git) this.showToast(git.errorMessage(error), 'error');
+    }
   }
 
   private async refreshGit(): Promise<void> {
-    if (!this.git) return;
+    const git = this.git;
+    if (!git || this.gitBusy) return;
     try {
-      await this.git.refresh();
-      this.gitError = '';
+      await git.refresh();
+      if (this.git === git) this.gitError = '';
     } catch (error) {
-      this.gitError = this.git.errorMessage(error);
+      if (this.git === git) this.gitError = git.errorMessage(error);
     }
-    this.renderGitPanel();
+    if (this.git === git) this.renderGitPanel();
   }
 
   private async loadGitHistory(): Promise<void> {
@@ -2101,49 +2410,62 @@ export class App {
   }
 
   private async commitGit(): Promise<void> {
-    if (!this.git || this.gitBusy) return;
-    await this.flushDirty();
-    await this.git.refreshStatus();
-    if (!this.git.canCommit) { this.renderGitPanel(); return; }
-    if (!this.gitMessage.trim()) { this.renderGitPanel(); return; }
+    const git = this.git;
+    if (!git || this.gitBusy) return;
     this.gitBusy = `${t('git.commit')}…`;
     this.renderGitPanel();
     try {
-      const commit = await this.git.commit(this.gitMessage);
+      if (!(await this.flushDirty()) || this.git !== git) return;
+      await git.refreshStatus();
+      if (this.git !== git || !git.canCommit || !this.gitMessage.trim()) return;
+      await git.commit(this.gitMessage);
+      if (this.git !== git) return;
       this.gitMessage = '';
       this.setStatus(t('git.commitSuccess'), 'success');
       this.showToast(t('git.commitSuccess'), 'success', { label: t('git.push'), run: () => void this.pushGit() });
       this.gitError = '';
-      if (commit) this.gitView = 'changes';
+      this.gitView = 'changes';
     } catch (error) {
-      this.gitError = this.git.errorMessage(error);
-      this.showToast(this.gitError, 'error');
+      if (this.git === git) {
+        this.gitError = git.errorMessage(error);
+        this.showToast(this.gitError, 'error');
+      }
     } finally {
-      this.gitBusy = '';
-      this.updateGitBadge();
-      this.renderGitPanel();
+      if (this.git === git) {
+        this.gitBusy = '';
+        this.updateGitBadge();
+        this.renderGitPanel();
+      }
     }
   }
 
   private async pushGit(): Promise<void> {
-    if (!this.git || this.gitBusy) return;
+    const git = this.git;
+    if (!git?.remote || this.gitBusy) return;
+    if (git.pushBlocked) { this.openGitComparison(); return; }
+    const { owner, repo } = git.remote;
     this.gitBusy = `${t('git.push')}…`;
     this.renderGitPanel();
     try {
-      const commit = await this.git.push();
-      this.setStatus(t('git.pushSuccess', { branch: this.git.branch }), 'success');
-      this.showToast(t('git.pushSuccess', { branch: this.git.branch }), 'success', {
+      const commit = await git.push();
+      if (this.git !== git) return;
+      this.setStatus(t('git.pushSuccess', { branch: git.branch }), 'success');
+      this.showToast(t('git.pushSuccess', { branch: git.branch }), 'success', {
         label: 'GitHub',
-        run: () => window.open(`${repoUrl(this.git!.remote!.owner, this.git!.remote!.repo)}/commit/${commit.sha}`, '_blank', 'noopener'),
+        run: () => window.open(`${repoUrl(owner, repo)}/commit/${commit.sha}`, '_blank', 'noopener'),
       });
       this.gitError = '';
     } catch (error) {
-      this.gitError = this.git.errorMessage(error);
-      this.showToast(this.gitError, 'error');
+      if (this.git === git) {
+        this.gitError = git.errorMessage(error);
+        this.showToast(this.gitError, 'error', git.pushBlocked ? { label: t('git.fetchCompare'), run: () => this.openGitComparison() } : undefined);
+      }
     } finally {
-      this.gitBusy = '';
-      this.updateGitBadge();
-      this.renderGitPanel();
+      if (this.git === git) {
+        this.gitBusy = '';
+        this.updateGitBadge();
+        this.renderGitPanel();
+      }
     }
   }
 
@@ -2163,8 +2485,9 @@ export class App {
     }
     menu.append(h('button', {
       class: 'btn btn-primary push-menu-action',
+      disabled: !git.canPush && !git.pushBlocked,
       onclick: () => { this.closePopover(); void this.pushGit(); },
-    }, h('span', { html: icon('cloud', 13) }), h('span', { text: git.pending.length === 1 ? t('git.pushOne') : t('git.pushAll', { count: git.pending.length }) })));
+    }, h('span', { html: icon('cloud', 13) }), h('span', { text: git.pushBlocked ? t('git.fetchCompare') : git.pending.length === 1 ? t('git.pushOne') : t('git.pushAll', { count: git.pending.length }) })));
     layer.append(menu);
     this.overlay.append(layer);
     this.popover = layer;
@@ -2195,6 +2518,8 @@ export class App {
       { label: t('git.unstageAll'), icon: 'close', run: () => { git.unstageAll(); this.renderGitPanel(); } },
       { label: t('git.applyIgnore'), icon: 'check', run: () => void this.applyGitignore() },
       { label: t('git.refresh'), icon: 'refresh', run: () => void this.refreshGit() },
+      ...(git.canSwitchBranches ? [{ label: t('git.branches'), icon: 'git-branch', run: () => this.openGitBranches() }] : []),
+      ...(git.pending.length ? [{ label: t('git.fetchCompare'), icon: 'git-branch', run: () => this.openGitComparison() }] : []),
       { label: t('git.remoteOpen'), icon: 'link', run: () => { if (git.remote) window.open(repoUrl(git.remote.owner, git.remote.repo), '_blank', 'noopener'); } },
     ]);
   }
@@ -2252,9 +2577,10 @@ export class App {
     }
   }
 
-  private async flushDirty(): Promise<void> {
+  private async flushDirty(): Promise<boolean> {
     const dirty = this.tabs.tabs.filter((tab) => tab.dirty);
     for (const tab of dirty) await this.saveTab(tab, true);
+    return this.tabs.tabs.every((tab) => !tab.dirty);
   }
 
   /* ── Diff view ────────────────────────────────────────────────── */
@@ -2384,6 +2710,143 @@ export class App {
       this.gitDialog.remove();
       this.gitDialog = null;
     }
+  }
+
+  private openGitBranches(): void {
+    const git = this.git;
+    if (!git?.canSwitchBranches || this.gitBusy) return;
+    this.openGitModal(t('git.branches'), (body) => {
+      const branch = h('select', { class: 'field-input', disabled: true });
+      const option = (name: string) => h('option', { value: name, text: name });
+      const selectAction = h('button', { class: 'btn btn-primary', type: 'submit', disabled: true }, t('git.branchSwitch'));
+      const selection = h('form', { class: 'git-form' },
+        h('label', { class: 'field' }, h('span', { text: t('git.remoteBranch') }), branch),
+        h('div', { class: 'git-modal-actions' }, selectAction),
+      );
+      const status = h('p', { class: 'git-modal-note', role: 'status', text: t('git.loading') });
+      const error = h('div', { class: 'form-error', role: 'alert', hidden: true });
+      const showError = (reason: unknown) => {
+        error.textContent = git.errorMessage(reason);
+        error.hidden = false;
+      };
+      branch.addEventListener('change', () => { selectAction.disabled = !branch.value || branch.value === git.branch; });
+      selection.addEventListener('submit', (event) => {
+        event.preventDefault();
+        if (selectAction.disabled || this.git !== git) return;
+        selectAction.disabled = true;
+        branch.disabled = true;
+        error.hidden = true;
+        void this.projects.openGitHubBranch(git.project, branch.value).catch(showError).finally(() => {
+          if (this.git === git) {
+            branch.disabled = false;
+            selectAction.disabled = branch.value === git.branch;
+          }
+        });
+      });
+      branch.append(option(git.branch));
+      body.append(h('p', { class: 'git-modal-note' }, t('git.branchCurrent'), ' ', h('strong', { text: git.branch })), selection, status);
+      void git.listBranches().then((branches) => {
+        if (this.git !== git || !body.isConnected) return;
+        const selected = branch.value;
+        const names = new Set([...branch.options].map((item) => item.value));
+        for (const item of branches) names.add(item.name);
+        branch.replaceChildren(...[...names].map(option));
+        branch.value = selected;
+        status.hidden = names.size > 1;
+        status.textContent = t('git.branchNoOther');
+        branch.disabled = names.size === 1;
+      }).catch((reason: unknown) => { status.hidden = true; showError(reason); });
+      if (git.token) {
+        const name = h('input', { class: 'field-input', required: true, autocomplete: 'off' });
+        const create = h('button', { class: 'btn btn-ghost', type: 'submit' }, t('git.branchCreate'));
+        const form = h('form', { class: 'git-form' },
+          h('label', { class: 'field' }, h('span', { text: t('git.branchName') }), name),
+          h('div', { class: 'git-modal-actions' }, create),
+        );
+        form.addEventListener('submit', (event) => {
+          event.preventDefault();
+          if (this.git !== git || create.disabled) return;
+          create.disabled = true;
+          error.hidden = true;
+          void git.createBranch(name.value).then((created) => {
+            if (this.git !== git || !body.isConnected) return;
+            if (![...branch.options].some((item) => item.value === created)) branch.append(option(created));
+            branch.disabled = false;
+            branch.value = created;
+            selectAction.disabled = false;
+            status.hidden = true;
+            name.value = '';
+            this.showToast(t('git.branchCreated', { branch: created }), 'success');
+          }).catch(showError).finally(() => { create.disabled = false; });
+        });
+        body.append(form);
+      }
+      body.append(error);
+    });
+  }
+
+  private openGitComparison(): void {
+    const git = this.git;
+    if (!git?.remote || !git.pending.length || this.gitBusy) return;
+    const url = repoUrl(git.remote.owner, git.remote.repo);
+    this.openGitModal(t('git.branchCompare'), (body) => {
+      const status = h('p', { class: 'git-modal-note', role: 'status', text: t('git.loading') });
+      const error = h('div', { class: 'form-error', role: 'alert', hidden: true });
+      body.append(status);
+      void git.fetchAndComparePending().then((comparison) => {
+        if (this.git !== git || !body.isConnected) return;
+        if (comparison) {
+          status.textContent = t('git.branchComparison', { ahead: comparison.ahead_by, behind: comparison.behind_by });
+          status.after(h('p', { class: 'git-modal-note' }, h('a', {
+            href: `${url}/compare/${comparison.remoteSha}...${comparison.pendingSha}`, target: '_blank', rel: 'noopener',
+          }, t('git.branchCompareOpen'))));
+        } else {
+          status.textContent = t('git.error.notFound');
+        }
+        this.gitError = '';
+        this.updateGitBadge();
+        this.renderGitPanel();
+        renderPublish();
+      }).catch((reason: unknown) => {
+        if (this.git !== git || !body.isConnected) return;
+        status.textContent = git.errorMessage(reason);
+        renderPublish();
+      });
+      const renderPublish = () => {
+        if (!git.pending.length || !git.token) return;
+        const name = h('input', { class: 'field-input', required: true, autocomplete: 'off' });
+        const publish = h('button', { class: 'btn btn-primary', type: 'submit' }, t('git.pushNewBranch'));
+        const form = h('form', { class: 'git-form' },
+          h('p', { class: 'git-modal-note', text: t('git.pushNewBranchNote') }),
+          h('label', { class: 'field' }, h('span', { text: t('git.branchName') }), name),
+          error,
+          h('div', { class: 'git-modal-actions' }, publish),
+        );
+        form.addEventListener('submit', (event) => {
+          event.preventDefault();
+          if (this.git !== git || publish.disabled) return;
+          publish.disabled = true;
+          error.hidden = true;
+          void git.publishPendingToBranch(name.value).then(({ branch }) => {
+            if (this.git !== git) return;
+            const branchUrl = `${url}/tree/${branch.split('/').map(encodeURIComponent).join('/')}`;
+            if (body.isConnected) {
+              form.replaceWith(h('p', { class: 'git-modal-note', role: 'status' },
+                t('git.pushNewBranchSuccess', { branch }), ' ', h('a', { href: branchUrl, target: '_blank', rel: 'noopener' }, t('git.remoteOpen')),
+              ));
+            }
+            this.showToast(t('git.pushNewBranchSuccess', { branch }), 'success', {
+              label: t('git.remoteOpen'), run: () => window.open(branchUrl, '_blank', 'noopener'),
+            });
+          }).catch((reason: unknown) => {
+            publish.disabled = false;
+            error.textContent = git.errorMessage(reason);
+            error.hidden = false;
+          });
+        });
+        body.append(form);
+      };
+    });
   }
 
   private gitAvatar(size: 'small' | 'large' = 'small'): HTMLElement {
@@ -2690,11 +3153,16 @@ export class App {
         h('button', {
           class: 'btn btn-primary small',
           disabled: cap.status === 'starting', dataset: { capControl: 'check' },
-          onclick: () => { void this.capabilities.checkAgent().then((ok) => { if (!ok) this.showToast(t('cap.toast.agentNotResponding'), 'info'); }); },
-        }, icon('plug', 13), cap.status === 'ready' ? t('cap.button.checkAgain') : t('cap.button.check')),
+          onclick: () => this.localAgent ? this.clearAgent(true) : this.openAgentDialog(),
+        }, icon('plug', 13), t(this.localAgent ? 'agent.disconnect' : 'agent.connect')),
         h('button', { class: 'btn btn-ghost small', onclick: () => void this.copyText(this.capabilities.commandForAgent()) }, icon('copy', 13), t('cap.button.command')),
       );
-      command = h('pre', { class: 'cap-command' }, h('code', { text: this.capabilities.commandForAgent() }));
+      if (this.localAgent) {
+        command = h('p', { class: 'cap-desc', text: this.localAgent.workspace.path });
+        actions.append(h('button', {
+          class: 'btn btn-ghost small', onclick: () => this.openPanel('run'),
+        }, icon('play', 13), t('rail.run')));
+      }
     } else if (cap.id === 'github') {
       actions.append(h('button', { class: 'btn btn-primary small', onclick: () => this.openProjectMenu('github') }, icon('github', 13), t('cap.button.open')));
     } else {
@@ -2703,12 +3171,15 @@ export class App {
 
     card.append(title, h('p', { class: 'cap-desc', text: cap.description }), progress, meta, actions);
     if (cap.autoload !== undefined) {
-      const label = t(cap.id === 'agent-local' ? 'cap.autoloadAgent' : 'cap.autoload');
+      const label = t(cap.id === 'agent-local' ? 'agent.autoload' : 'cap.autoload');
       const checkbox = h('input', {
         type: 'checkbox', dataset: { capControl: 'autoload' }, 'aria-label': `${cap.name} · ${label}`,
       });
       checkbox.checked = cap.autoload;
-      checkbox.addEventListener('change', () => this.capabilities.setAutoload(cap.id, checkbox.checked));
+      checkbox.addEventListener('change', () => {
+        this.capabilities.setAutoload(cap.id, checkbox.checked);
+        if (cap.id === 'agent-local') this.saveAgentReconnect(checkbox.checked);
+      });
       card.append(h('label', { class: 'cap-autoload' }, checkbox, h('span', { text: label })));
     }
     if (command) card.append(command);
@@ -2762,12 +3233,20 @@ export class App {
   }
 
   private renderConsole(body = this.els.bottomBody, actions = this.els.bottomActions): void {
+    const previousInput = body.querySelector<HTMLInputElement>('.console-input');
+    const restoreFocus = document.activeElement === previousInput;
+    const running = this.pythonRun !== null;
+    const inputEnabled = this.state.pythonReady && !running;
     clear(body);
     clear(actions);
     actions.append(
-      h('span', { class: `console-status ${this.state.pythonReady ? 'ready' : 'idle'}`, text: this.state.pythonReady ? t('cap.console.ready') : t('cap.console.off') }),
+      h('span', {
+        class: `console-status ${this.state.pythonReady ? 'ready' : 'idle'}`,
+        text: t(running ? 'cap.console.running' : this.state.pythonReady ? 'cap.console.ready' : 'cap.console.off'),
+      }),
       this.iconButton('trash', t('cap.console.clear'), () => this.clearConsole()),
     );
+    if (running) actions.append(this.iconButton('stop', t('cap.console.stop'), () => this.stopPython()));
     body.classList.add('console-body');
     const output = h('div', { class: 'console-output', role: 'log' });
     for (const line of this.state.consoleLines) {
@@ -2775,7 +3254,7 @@ export class App {
     }
     const input = h('input', {
       class: 'console-input', placeholder: this.state.pythonReady ? t('cap.console.placeholder') : t('cap.console.placeholderDisabled'),
-      disabled: !this.state.pythonReady,
+      disabled: !inputEnabled, value: previousInput?.value,
       'aria-label': t('cap.console.inputAria'),
     });
     input.addEventListener('keydown', (event) => {
@@ -2783,34 +3262,51 @@ export class App {
       if (event.key === 'ArrowUp') { event.preventDefault(); input.value = this.consoleHistory.at(-1) ?? input.value; }
     });
     const run = h('button', {
-      class: 'console-run', title: t('cap.console.run'), disabled: !this.state.pythonReady,
+      class: 'console-run', title: t('cap.console.run'), disabled: !inputEnabled,
       onclick: () => void this.runConsoleInput(input),
     }, h('span', { html: icon('play', 14) }));
     const prompt = h('div', { class: 'console-prompt' }, h('span', { class: 'console-chevron', text: '>>>' }), input, run);
     body.append(output, prompt);
     requestAnimationFrame(() => { output.scrollTop = output.scrollHeight; });
-    if (this.state.pythonReady) setTimeout(() => input.focus(), 20);
+    if (restoreFocus && inputEnabled) input.focus({ preventScroll: true });
   }
 
   private consoleHistory: string[] = [];
+  private pythonRun: symbol | null = null;
 
   private async runConsoleInput(input: HTMLInputElement): Promise<void> {
     const code = input.value.trim();
-    if (!code || !this.state.pythonReady) return;
+    if (!code || !this.state.pythonReady || this.pythonRun) return;
     this.consoleHistory.push(code);
     if (this.consoleHistory.length > 40) this.consoleHistory.shift();
     input.value = '';
-    this.state.consoleLines.push({ text: `>>> ${code}`, kind: 'in' });
-    this.renderConsole();
+    this.onPythonOutput(`>>> ${code}`, 'in');
+    await this.runPythonCode(code);
+    if (this.state.bottomPanel === 'console') this.focusConsoleInput();
+  }
+
+  private async runPythonCode(code: string, path?: string): Promise<void> {
+    if (this.pythonRun) return;
+    const run = Symbol();
+    this.pythonRun = run;
+    if (this.state.bottomPanel === 'console') this.renderConsole();
     try {
-      await this.capabilities.runPython(code);
+      if (!await this.capabilities.enablePython(false) || this.pythonRun !== run) return;
+      await this.capabilities.runPython(code, path);
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      this.state.consoleLines.push({ text: message, kind: 'err' });
-      if (this.state.bottomPanel === 'console') this.renderConsole();
+      if (this.pythonRun === run) this.onPythonOutput(error instanceof Error ? error.message : String(error), 'err');
     } finally {
-      if (this.state.bottomPanel === 'console') setTimeout(() => this.focusConsoleInput(), 30);
+      if (this.pythonRun === run) {
+        this.pythonRun = null;
+        if (this.state.bottomPanel === 'console') this.renderConsole();
+        if (this.state.bottomPanel === 'run') this.renderRun(this.els.bottomBody);
+      }
     }
+  }
+
+  private stopPython(): void {
+    this.pythonRun = null;
+    this.capabilities.resetPython(true);
   }
 
   private clearConsole(): void {
@@ -2822,11 +3318,17 @@ export class App {
     this.els.bottomBody.querySelector<HTMLInputElement>('.console-input')?.focus();
   }
 
-  private onPythonOutput(text: string, kind: 'out' | 'err' | 'sys'): void {
-    const lines = String(text).replace(/\n$/, '').split('\n');
+  private onPythonOutput(text: string, kind: 'out' | 'err' | 'sys' | 'in'): void {
+    const limit = 260;
+    const lines = text.replace(/\n$/, '').split('\n').slice(-limit);
     for (const line of lines) this.state.consoleLines.push({ text: line, kind });
-    if (this.state.consoleLines.length > 260) this.state.consoleLines.splice(0, this.state.consoleLines.length - 260);
-    if (this.state.bottomPanel === 'console') this.renderConsole();
+    if (this.state.consoleLines.length > limit) this.state.consoleLines.splice(0, this.state.consoleLines.length - limit);
+    if (this.state.bottomPanel !== 'console') return;
+    const output = this.els.bottomBody.querySelector('.console-output');
+    if (!output) return;
+    output.append(...lines.map((line) => h('div', { class: `console-line ${kind}`, text: line })));
+    while (output.childElementCount > limit) output.firstElementChild?.remove();
+    output.scrollTop = output.scrollHeight;
   }
 
   private onCapabilityChanged(id: string): void {
@@ -2834,7 +3336,10 @@ export class App {
     this.renderCapPill();
     if (id === 'python') {
       this.state.pythonReady = this.capabilities.isPythonReady();
+      if (this.capabilities.getStatus('python') === 'idle') this.pythonRun = null;
       this.renderStatus();
+      if (this.state.bottomPanel === 'console') this.renderConsole();
+      if (this.state.bottomPanel === 'run') this.renderRun(this.els.bottomBody);
     }
     if (id === PROJECT_TYPES_CAPABILITY) {
       this.scheduleProjectTypeCheck(0, true);
@@ -2854,26 +3359,196 @@ export class App {
     this.showToast(t('toast.pythonReady'), 'success');
   }
 
+  private openAgentDialog(): void {
+    const project = this.state.project;
+    if (project?.kind !== 'local') {
+      this.showToast(t('agent.selectFolder'), 'info');
+      return;
+    }
+    this.openGitModal(t('agent.connect'), (body) => {
+      const input = h('input', { class: 'field-input', type: 'password', autocomplete: 'off', required: true });
+      const error = h('p', { class: 'problem-error', hidden: true, role: 'alert' });
+      const submit = h('button', { type: 'submit', class: 'btn btn-primary' }, t('agent.connect'));
+      const form = h('form', { class: 'git-form' },
+        h('p', { class: 'problem-note', text: t('agent.setup') }),
+        h('pre', { class: 'terminal-command' }, h('code', { text: this.capabilities.commandForAgent() })),
+        h('button', { type: 'button', class: 'btn btn-ghost small', onclick: () => void this.copyText(this.capabilities.commandForAgent()) }, t('terminal.copy')),
+        h('label', { class: 'field' }, h('span', { text: t('agent.token') }), input),
+        error,
+        submit,
+      );
+      form.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        if (!input.value.trim()) return;
+        submit.disabled = true;
+        error.hidden = true;
+        try {
+          if (await this.attachAgent(project, input.value.trim(), (workspace) =>
+            form.isConnected && window.confirm(t('agent.confirm', { path: workspace.path })))) {
+            this.closeGitDialog();
+          }
+        } catch (reason) {
+          error.textContent = reason instanceof Error ? reason.message : String(reason);
+          error.hidden = false;
+        } finally {
+          submit.disabled = false;
+        }
+      });
+      body.append(form);
+      requestAnimationFrame(() => input.focus());
+    });
+  }
+
+  private async attachAgent(
+    project: ProjectSource, token: string, approve: (workspace: AgentWorkspace) => boolean,
+  ): Promise<boolean> {
+    if (this.state.project !== project || this.agentConnect) return false;
+    const controller = new AbortController();
+    this.agentConnect = controller;
+    this.capabilities.setAgentState('starting');
+    try {
+      const { LocalAgentClient } = await import('./services/agent');
+      const client = new LocalAgentClient(token);
+      const workspace = await client.describe(AbortSignal.any([controller.signal, AbortSignal.timeout(6000)]));
+      if (controller.signal.aborted || this.state.project !== project) return false;
+      if (workspace.name !== project.name) {
+        throw new Error(t('agent.folderMismatch', { folder: workspace.name, project: project.name }));
+      }
+      if (!approve(workspace)) {
+        this.capabilities.setAgentState('idle');
+        return false;
+      }
+      this.localAgent = { client, workspace, token };
+      this.saveAgentReconnect(Boolean(this.capabilities.list().find((item) => item.id === 'agent-local')?.autoload));
+      this.capabilities.setAgentState('ready');
+      this.renderAgentPanels();
+      return true;
+    } catch (error) {
+      if (controller.signal.aborted) return false;
+      this.capabilities.setAgentState('error', error instanceof Error ? error.message : String(error));
+      throw error;
+    } finally {
+      if (this.agentConnect === controller) this.agentConnect = null;
+    }
+  }
+
+  private saveAgentReconnect(enabled: boolean): void {
+    try {
+      const agent = this.localAgent;
+      if (enabled && agent && this.state.project) {
+        sessionStorage.setItem(AGENT_RECONNECT, JSON.stringify({
+          project: this.state.project.id, path: agent.workspace.path, token: agent.token,
+        }));
+      } else if (!enabled) sessionStorage.removeItem(AGENT_RECONNECT);
+    } catch { /* no automatic reconnection when browser storage is unavailable */ }
+  }
+
+  private async restoreAgent(): Promise<void> {
+    const project = this.state.project;
+    if (project?.kind !== 'local' || !this.capabilities.list().find((item) => item.id === 'agent-local')?.autoload) return;
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(AGENT_RECONNECT) ?? 'null') as
+        { project: string; path: string; token: string } | null;
+      if (saved?.project === project.id && saved.token) {
+        await this.attachAgent(project, saved.token, (workspace) => workspace.path === saved.path);
+      }
+    } catch { /* the capability card reports connection errors */ }
+  }
+
+  private clearAgent(forget = false): void {
+    this.agentConnect?.abort();
+    this.agentRun?.abort();
+    this.agentSearch?.abort();
+    this.agentConnect = this.agentRun = this.agentSearch = null;
+    this.localAgent = null;
+    this.agentOutput = [];
+    this.agentDiagnostics.clear();
+    if (forget) this.saveAgentReconnect(false);
+    if (this.capabilities.getStatus('agent-local') !== 'idle') this.capabilities.setAgentState('idle');
+    if (forget) this.renderAgentPanels();
+  }
+
+  private renderAgentPanels(): void {
+    if (this.state.leftPanel === 'search') this.renderSearchPanel(this.els.leftBody);
+    const panel = this.state.bottomPanel;
+    if (panel === 'run' || panel === 'terminal' || panel === 'problems') this.renderPanel(panel);
+  }
+
+  private async runAgentTool(tool: AgentTool): Promise<void> {
+    const agent = this.localAgent;
+    if (this.agentRun || !agent?.workspace.tools[tool]) return;
+    const controller = new AbortController();
+    this.agentRun = controller;
+    this.agentOutput = [];
+    this.agentDiagnostics.delete(tool);
+    this.openPanel('terminal');
+    const title = AGENT_TOOLS.find((item) => item.id === tool)!.title;
+    try {
+      if (!await this.flushDirty()) throw new Error(t('agent.runSave'));
+      controller.signal.throwIfAborted();
+      this.appendAgentOutput(t('agent.runStarted', { tool: t(title) }), 'sys');
+      const result = await agent.client.run(tool, ({ text, kind }) => {
+        if (this.agentRun === controller) this.appendAgentOutput(text, kind);
+      }, controller.signal);
+      if (this.agentRun !== controller) return;
+      this.agentDiagnostics.set(tool, result.diagnostics);
+      this.appendAgentOutput(result.exitCode === null ? t('agent.runInterrupted')
+        : t('agent.runExit', { code: result.exitCode }), result.exitCode === 0 ? 'sys' : 'err');
+    } catch (error) {
+      if (this.agentRun === controller) {
+        if (controller.signal.aborted) this.appendAgentOutput(t('agent.runCancelled'), 'sys');
+        else this.appendAgentOutput(error instanceof Error ? error.message : String(error), 'err');
+      }
+    } finally {
+      if (this.agentRun === controller) {
+        this.agentRun = null;
+        this.applyEditorDiagnostics();
+        const panel = this.state.bottomPanel;
+        if (panel === 'run' || panel === 'terminal' || panel === 'problems') this.renderPanel(panel);
+      }
+    }
+  }
+
+  private appendAgentOutput(text: string, kind: 'out' | 'err' | 'sys'): void {
+    const limit = 300;
+    const lines = text.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n')
+      .slice(-limit).map((line) => ({ text: line, kind }));
+    this.agentOutput = [...this.agentOutput, ...lines].slice(-limit);
+    if (this.state.bottomPanel !== 'terminal') return;
+    const output = this.els.bottomBody.querySelector('.console-output');
+    if (!output) return;
+    output.append(...lines.map((line) => h('div', { class: `console-line ${kind}`, text: line.text })));
+    while (output.childElementCount > limit) output.firstElementChild?.remove();
+    output.scrollTop = output.scrollHeight;
+  }
+
   private renderTerminal(body: HTMLElement, actions: HTMLElement): void {
     clear(body);
     clear(actions);
-    actions.append(h('span', { class: 'core-chip', text: t('cap.agentRequired') }));
-    body.append(
-      h('div', { class: 'empty-state terminal-empty' },
-        h('div', { class: 'empty-icon', html: icon('terminal', 24) }),
-        h('strong', { text: t('terminal.title') }),
-        h('p', { text: t('terminal.body') }),
-        h('pre', { class: 'terminal-command' }, h('code', { text: this.capabilities.commandForAgent() })),
-        h('div', { class: 'empty-actions' },
-          h('button', { class: 'btn btn-primary small', onclick: () => void this.copyText(this.capabilities.commandForAgent()) }, icon('copy', 13), t('terminal.copy')),
-          h('button', { class: 'btn btn-ghost small', onclick: () => { this.openPanel('capabilities'); void this.capabilities.checkAgent().then(() => this.renderCapabilities()); } }, icon('plug', 13), t('terminal.check')),
-        ),
-      ),
-    );
+    if (!this.localAgent) {
+      body.append(this.emptyState('terminal', t('agent.output'), t('agent.outputEmpty')));
+      actions.append(h('button', { class: 'btn btn-primary small', onclick: () => this.openAgentDialog() }, t('agent.connect')));
+      return;
+    }
+    if (this.agentRun) {
+      actions.append(h('button', { class: 'btn btn-ghost small', onclick: () => this.agentRun?.abort() }, t('agent.runStop')));
+    }
+    if ([...this.agentDiagnostics.values()].some((issues) => issues.length)) {
+      actions.append(h('button', { class: 'btn btn-ghost small', onclick: () => this.openPanel('problems') }, t('rail.problems')));
+    }
+    actions.append(h('button', { class: 'btn btn-ghost small', onclick: () => this.openPanel('run') }, t('rail.run')));
+    const output = h('div', { class: 'console-output agent-output', role: 'log', 'aria-label': t('agent.output') },
+      ...this.agentOutput.map((line) => h('div', { class: `console-line ${line.kind}`, text: line.text })));
+    if (!this.agentOutput.length && !this.agentRun) {
+      output.append(h('div', { class: 'console-line sys', text: t('agent.outputEmpty') }));
+    }
+    body.append(output);
+    requestAnimationFrame(() => { output.scrollTop = output.scrollHeight; });
   }
 
   private refreshFileTools(): void {
     if (this.state.rightPanel === 'capabilities') this.renderCapabilities();
+    if (this.state.bottomPanel === 'run') this.renderRun(this.els.bottomBody);
     this.scheduleSyntaxCheck();
     this.applyEditorDiagnostics();
   }
@@ -2989,6 +3664,9 @@ export class App {
         issues.push({ ...issue, line: issue.line, column: issue.column, message: `TS${issue.code} ${issue.message}` });
       }
     }
+    for (const group of this.agentDiagnostics.values()) {
+      issues.push(...group.filter((issue) => issue.path === tab.path));
+    }
     this.editor.setSyntaxDiagnostics(tab, issues);
   }
 
@@ -2997,6 +3675,7 @@ export class App {
     clear(actions);
     const tab = this.tabs.active;
     const project = this.state.project;
+    const agentIssues = this.renderAgentProblems(body);
     const typeStatus = this.capabilities.getStatus(PROJECT_TYPES_CAPABILITY);
     if (project && typeStatus !== 'idle') {
       const syntaxIssues = tab && !this.diffOpen ? this.currentSyntaxIssues(tab) : [];
@@ -3008,11 +3687,12 @@ export class App {
     }
     const language = syntaxLanguageFor(tab?.path ?? null);
     if (!tab || !language || this.diffOpen) {
-      body.append(this.emptyState('file-code', t('problems.noFileTitle'), t('problems.noFileText')));
+      if (!agentIssues) body.append(this.emptyState('file-code', t('problems.noFileTitle'), t('problems.noFileText')));
       return;
     }
     const status = this.capabilities.getStatus(syntaxCapabilityId(language));
     if (status !== 'ready') {
+      if (agentIssues) return;
       const key = status === 'error' ? 'problems.failed' : status === 'starting' ? 'problems.loading' : 'problems.disabled';
       body.append(this.emptyState('zap', t(key), t('problems.capabilitiesText')));
       actions.append(h('button', {
@@ -3028,10 +3708,29 @@ export class App {
     }
     const { issues } = this.syntaxResult;
     if (!issues.length) {
-      body.append(this.emptyState('check', t('problems.emptyTitle'), t('problems.emptyText', { file: tab.name })));
+      if (!agentIssues) body.append(this.emptyState('check', t('problems.emptyTitle'), t('problems.emptyText', { file: tab.name })));
       return;
     }
     body.append(this.renderProblemList(tab.name, issues, (line, column) => this.editor.goToLine(line, column)));
+  }
+
+  private renderAgentProblems(body: HTMLElement): boolean {
+    const files = new Map<string, AgentDiagnostic[]>();
+    for (const diagnostics of this.agentDiagnostics.values()) {
+      for (const issue of diagnostics) {
+        const issues = files.get(issue.path);
+        if (issues) issues.push(issue);
+        else files.set(issue.path, [issue]);
+      }
+    }
+    if (!files.size) return false;
+    const section = h('section', { class: 'project-problems', 'aria-label': t('agent.problems') },
+      h('div', { class: 'problem-section-title', text: t('agent.problems') }));
+    for (const [path, issues] of files) {
+      section.append(this.renderProblemList(path, issues, (line, column) => void this.goToProjectProblem(path, line, column)));
+    }
+    body.append(section);
+    return true;
   }
 
   private renderProjectTypeProblems(project: ProjectSource, body: HTMLElement, actions: HTMLElement): void {
@@ -3111,7 +3810,19 @@ export class App {
 
   private async goToProjectProblem(path: string, line: number, column: number): Promise<void> {
     const project = this.state.project;
+    if (!project) return;
+    try {
+      if (!project.files.includes(path) && !await project.revealFile?.(path)) {
+        this.showToast(t('error.fileNotFound', { path }), 'info');
+        return;
+      }
+    } catch (error) {
+      this.showToast(error instanceof Error ? error.message : String(error), 'error');
+      return;
+    }
+    if (this.state.project !== project) return;
     if (this.diffOpen) this.closeDiff();
+    this.expandTo(path);
     await this.openFile(path, false);
     await this.editorLoad;
     const tab = this.tabs.active;
@@ -3125,18 +3836,40 @@ export class App {
 
   private renderRun(body: HTMLElement): void {
     clear(body);
+    const active = this.tabs.active;
+    const pythonFile = active && extname(active.path) === 'py' ? active : null;
     const cards = [
-      { icon: 'python', title: t('run.pythonTitle'), note: t('run.pythonNote'), run: () => { this.openPanel('capabilities'); if (!this.state.pythonReady) void this.capabilities.enablePython(); } },
-      { icon: 'server', title: t('run.agentTitle'), note: t('run.agentNote'), run: () => { this.openPanel('capabilities'); void this.capabilities.checkAgent().then(() => this.renderCapabilities()); } },
-      { icon: 'play', title: t('run.currentTitle'), note: t('run.currentNote'), run: () => this.showToast(t('run.enableFirst'), 'info') },
+      {
+        icon: 'play', title: t('run.currentTitle'), disabled: !pythonFile || Boolean(this.pythonRun),
+        note: pythonFile ? t('run.currentPythonNote', { file: pythonFile.name }) : t('run.selectPython'),
+        run: () => void this.runCurrentFile(),
+      },
+      { icon: 'python', title: t('run.pythonTitle'), note: t('run.pythonNote'), run: () => void this.capabilities.enablePython() },
+      ...(this.localAgent
+        ? AGENT_TOOLS.filter(({ id }) => this.localAgent!.workspace.tools[id]).map(({ id, icon: toolIcon, title, note }) => ({
+          icon: toolIcon, title: t(title), note: t(note), disabled: Boolean(this.agentRun),
+          run: () => void this.runAgentTool(id),
+        }))
+        : [{ icon: 'server', title: t('agent.connect'), note: t('run.agentNote'), run: () => this.openAgentDialog() }]),
     ];
     body.append(
-      h('div', { class: 'run-grid' }, ...cards.map((card) => h('button', { class: 'run-card', onclick: card.run },
+      h('div', { class: 'run-grid' }, ...cards.map((card) => h('button', { class: 'run-card', onclick: card.run, disabled: card.disabled },
         h('span', { class: 'run-icon', html: icon(card.icon, 18) }),
         h('span', { class: 'run-copy' }, h('strong', { text: card.title }), h('small', { text: card.note })),
         h('span', { class: 'run-arrow', html: icon('chevron-right', 13) }),
       ))),
     );
+  }
+
+  private async runCurrentFile(): Promise<void> {
+    const tab = this.tabs.active;
+    if (!tab || extname(tab.path) !== 'py' || this.pythonRun) return;
+    if (this.editor.isLoading(tab)) await this.editorLoad;
+    if (this.tabs.active !== tab || !this.editor.isShowing(tab) || this.pythonRun) return;
+    const code = this.editor.getValue();
+    this.openPanel('console');
+    this.onPythonOutput(t('run.startingFile', { file: tab.path }), 'sys');
+    await this.runPythonCode(code, tab.path);
   }
 
   private emptyState(iconName: string, title: string, text: string): HTMLElement {
@@ -3244,7 +3977,7 @@ export class App {
       commands.push({ id: 'install', label: t('command.install'), icon: 'download', group: 'commands', run: () => void this.installPwa() });
     }
     if (this.state.updateAvailable) {
-      commands.push({ id: 'update', label: t('command.update'), icon: 'refresh', group: 'commands', run: () => this.pwa.applyUpdate() });
+      commands.push({ id: 'update', label: t('command.update'), icon: 'refresh', group: 'commands', run: () => this.applyAvailableUpdate() });
     }
     const files: PaletteItem[] = (project?.files ?? []).map((path) => ({
       id: `file:${path}`,
@@ -3349,6 +4082,15 @@ export class App {
 
   private bindGlobalEvents(): void {
     document.addEventListener('keydown', (event) => this.onGlobalKeydown(event), true);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState !== 'hidden' || !this.state.project) return;
+      const texts = new Map<string, string>();
+      for (const tab of this.tabs.tabs) {
+        const text = tab.dirty ? this.tabText(tab) : undefined;
+        if (text !== undefined) texts.set(tab.path, text);
+      }
+      void this.drafts.record(this.state.project.id, texts).catch(() => undefined);
+    });
     window.addEventListener('beforeunload', (event) => {
       if (this.tabs.tabs.some((tab) => tab.dirty)) {
         event.preventDefault();

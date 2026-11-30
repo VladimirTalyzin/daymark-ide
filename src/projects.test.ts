@@ -103,7 +103,7 @@ describe('ProjectManager startup', () => {
     reloaded.setToken('test-token');
     await expect(reloaded.restoreLast()).resolves.toBeNull();
 
-    expect(reloaded.current).toMatchObject({ id: 'github:test/repo', branch: 'release/next' });
+    expect(reloaded.current).toMatchObject({ id: 'github:test/repo@release%2Fnext', branch: 'release/next' });
     expect(onChange).toHaveBeenCalledWith(reloaded.current);
     expect(fetch).toHaveBeenCalledWith(`${repoUrl}/git/trees/release%2Fnext?recursive=1`, expect.objectContaining({
       headers: expect.objectContaining({ Authorization: 'Bearer test-token' }),
@@ -149,7 +149,7 @@ describe('ProjectManager startup', () => {
 
     const online = new ProjectManager(vi.fn());
     await expect(online.restoreLast()).resolves.toBeNull();
-    expect(online.current?.id).toBe('github:test/repo');
+    expect(online.current?.id).toBe('github:test/repo@main');
   });
 
   it('keeps the manual selection when a startup restore finishes later', async () => {
@@ -169,5 +169,64 @@ describe('ProjectManager startup', () => {
     expect(reloaded.current?.kind).toBe('demo');
     expect(onChange).toHaveBeenCalledTimes(1);
     expect(reloaded.recents()[0].kind).toBe('demo');
+  });
+
+  it('runs the save guard before switching and keeps the current project when preservation fails', async () => {
+    mockGitHub();
+    const onChange = vi.fn();
+    const preserve = vi.fn(async () => { throw new Error('draft unavailable'); });
+    const projects = new ProjectManager(onChange, preserve);
+    await projects.openGitHub('test/repo');
+    const previous = projects.current;
+
+    await expect(projects.openDemo()).rejects.toThrow('draft unavailable');
+
+    expect(preserve).toHaveBeenCalledOnce();
+    expect(projects.current).toBe(previous);
+    expect(projects.recents()[0].id).toBe(previous?.id);
+    expect(onChange).toHaveBeenCalledOnce();
+  });
+
+  it('refreshes a newly created source after the outgoing project is saved', async () => {
+    const projects = new ProjectManager(vi.fn(), async () => {
+      await projects.current?.writeFile?.('README.md', 'last edit before reopening');
+    });
+    await projects.openDemo();
+
+    const reopened = await projects.openDemo();
+
+    await expect(reopened.readFile('README.md')).resolves.toBe('last edit before reopening');
+  });
+
+  it('isolates editable file contents and rename tombstones by GitHub branch', async () => {
+    mockGitHub();
+    const projects = new ProjectManager(vi.fn());
+    const main = await projects.openGitHub('test/repo');
+    await main.createFile?.('first.ts', 'main contents');
+    await main.renameFile?.('first.ts', 'renamed.ts');
+
+    const other = await projects.openGitHubBranch(main, 'feature/docs');
+    expect(other.files).toEqual([]);
+    await other.createFile?.('renamed.ts', 'feature contents');
+    const restored = await projects.openGitHubBranch(other, 'main');
+
+    expect(restored.files).toEqual(['renamed.ts']);
+    expect(restored.removedPaths?.()).toEqual(new Set(['first.ts']));
+    await expect(restored.readFile('renamed.ts')).resolves.toBe('main contents');
+    await expect(other.readFile('renamed.ts')).resolves.toBe('feature contents');
+  });
+
+  it('keeps different file edits made by two open copies of the same branch', async () => {
+    mockGitHub();
+    const first = await new ProjectManager(vi.fn()).openGitHub('test/repo');
+    const second = await new ProjectManager(vi.fn()).openGitHub('test/repo');
+
+    await Promise.all([
+      first.createFile?.('first.ts', 'first workspace'),
+      second.createFile?.('second.ts', 'second workspace'),
+    ]);
+
+    const reopened = await new ProjectManager(vi.fn()).openGitHub('test/repo');
+    expect(reopened.files).toEqual(['first.ts', 'second.ts']);
   });
 });

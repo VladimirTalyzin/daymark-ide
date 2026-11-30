@@ -235,7 +235,7 @@ export class EditorHost {
     this.callbacks.onState(this.shown, this.view.state, this.view.scrollDOM.scrollTop);
   }
 
-  async show(tab: Tab, project: ProjectSource): Promise<void> {
+  async show(tab: Tab, project: ProjectSource, read = () => project.readFile(tab.path)): Promise<void> {
     if (this.current) this.setSyntaxDiagnostics(this.current, []);
     this.snapshot();
     this.current = tab;
@@ -254,7 +254,7 @@ export class EditorHost {
     }
 
     try {
-      const [content, language] = await Promise.all([project.readFile(tab.path), languageExtension(tab.path)]);
+      const [content, language] = await Promise.all([read(), languageExtension(tab.path)]);
       if (token !== this.loadToken) return;
       const extensions: Extension[] = [
         ...this.extensions(),
