@@ -210,6 +210,7 @@ async function indexLocalProject(root: AnyDirHandle): Promise<ProjectSource> {
     tree,
     files: flattenFiles(tree),
     readOnly: false,
+    localDirectory: root,
     async readFile(path) {
       const handle = handles.get(path);
       if (!handle) throw new Error(t('error.fileUnavailable', { path }));
@@ -331,7 +332,8 @@ export async function createGitHubProject(input: string | GitHubProjectLocation,
     tree,
     files: flattenFiles(tree),
     readOnly: false,
-    async readFile(path) {
+    async readFile(path, signal) {
+      signal?.throwIfAborted();
       const local = overlay[path];
       if (local !== undefined) return local;
       const cached = cache.get(path);
@@ -340,7 +342,7 @@ export async function createGitHubProject(input: string | GitHubProjectLocation,
       if (!sha) throw new Error(t('error.fileNotFound', { path }));
       const response = await fetch(
         `https://api.github.com/repos/${parsed.owner}/${parsed.repo}/git/blobs/${sha}`,
-        { headers },
+        { headers, signal },
       );
       if (!response.ok) throw await githubError(response);
       const data = await response.json() as { content: string; encoding: string };

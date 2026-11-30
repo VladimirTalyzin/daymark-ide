@@ -2,12 +2,16 @@ import { basicSetup } from 'codemirror';
 import type { Extension } from '@codemirror/state';
 import { Compartment, EditorState } from '@codemirror/state';
 import { EditorView, type ViewUpdate } from '@codemirror/view';
-import { HighlightStyle, indentUnit, syntaxHighlighting } from '@codemirror/language';
+import { ensureSyntaxTree, HighlightStyle, indentUnit, syntaxHighlighting } from '@codemirror/language';
+import { forEachDiagnostic, linter, setDiagnosticsEffect, type Diagnostic } from '@codemirror/lint';
 import { tags } from '@lezer/highlight';
 import type { ProjectSource, Tab } from './types';
 import { extname } from './dom';
 import { i18n, t } from './i18n';
 import { phrasesFor } from './editor/phrases';
+import { errorOverview } from './editor/error-overview';
+import { syntaxLanguageFor } from './capability-context';
+import type { SyntaxIssue } from './services/syntax';
 
 const mono = '"JetBrains Mono", "SFMono-Regular", "Cascadia Code", Menlo, Consolas, "Liberation Mono", monospace';
 
@@ -87,6 +91,7 @@ const daymarkHighlight = HighlightStyle.define([
 ]);
 
 const phrasesCompartment = new Compartment();
+const diagnosticsCompartment = new Compartment();
 
 const baseExtensions: Extension[] = [
   basicSetup,
@@ -99,17 +104,20 @@ const baseExtensions: Extension[] = [
 
 async function languageExtension(path: string): Promise<Extension | null> {
   const ext = extname(path);
+  const syntax = syntaxLanguageFor(path);
+  if (syntax === 'python') {
+    const { python } = await import('@codemirror/lang-python');
+    return python();
+  }
+  if (syntax === 'php') {
+    const { php } = await import('@codemirror/lang-php');
+    return php();
+  }
+  if (syntax === 'javascript' || syntax === 'typescript') {
+    const { javascript } = await import('@codemirror/lang-javascript');
+    return javascript({ typescript: syntax === 'typescript', jsx: ext === 'jsx' || ext === 'tsx' });
+  }
   switch (ext) {
-    case 'ts':
-    case 'tsx': {
-      const { javascript } = await import('@codemirror/lang-javascript');
-      return javascript({ typescript: true, jsx: ext === 'tsx' });
-    }
-    case 'js':
-    case 'jsx': {
-      const { javascript } = await import('@codemirror/lang-javascript');
-      return javascript({ jsx: ext === 'jsx' });
-    }
     case 'html':
     case 'htm': {
       const { html } = await import('@codemirror/lang-html');
@@ -124,14 +132,6 @@ async function languageExtension(path: string): Promise<Extension | null> {
     case 'ipynb': {
       const { json } = await import('@codemirror/lang-json');
       return json();
-    }
-    case 'py': {
-      const { python } = await import('@codemirror/lang-python');
-      return python();
-    }
-    case 'php': {
-      const { php } = await import('@codemirror/lang-php');
-      return php();
     }
     case 'md':
     case 'markdown': {
@@ -161,22 +161,38 @@ export async function diffExtensions(path: string): Promise<Extension[]> {
 }
 
 function indentFor(path: string): string {
+  const syntax = syntaxLanguageFor(path);
   const ext = extname(path);
-  return ['py', 'php', 'rb', 'sh'].includes(ext) ? '    ' : '  ';
+  return syntax === 'python' || syntax === 'php' || ext === 'rb' || ext === 'sh' ? '    ' : '  ';
 }
 
 export interface EditorCallbacks {
   onState(tab: Tab, state: EditorState, scrollTop: number): void;
   onDirty(tab: Tab): void;
   onCursor(line: number, col: number, selection: number): void;
+  onOpenProblems(): void;
+}
+
+function documentPosition(state: EditorState, lineNumber: number, column: number): number {
+  const line = state.doc.line(Math.max(1, Math.min(state.doc.lines, lineNumber)));
+  return line.from + Math.max(0, Math.min(line.length, column - 1));
 }
 
 export class EditorHost {
   readonly view: EditorView;
+  private readonly diagnosticsExtension: Extension;
   private current: Tab | null = null;
+  private shown: Tab | null = null;
   private loadToken = 0;
 
   constructor(private readonly host: HTMLElement, private readonly callbacks: EditorCallbacks) {
+    this.diagnosticsExtension = [
+      linter(null),
+      EditorState.transactionExtender.of((transaction) =>
+        transaction.docChanged ? { effects: setDiagnosticsEffect.of([]) } : null,
+      ),
+      errorOverview(() => callbacks.onOpenProblems(), (position) => this.goToPosition(position)),
+    ];
     this.view = new EditorView({
       parent: host,
       state: EditorState.create({ doc: '', extensions: this.extensions() }),
@@ -187,12 +203,13 @@ export class EditorHost {
   private extensions(): Extension[] {
     return [
       ...baseExtensions,
+      diagnosticsCompartment.of([]),
       EditorView.updateListener.of((update) => this.handleUpdate(update)),
     ];
   }
 
   private handleUpdate(update: ViewUpdate): void {
-    const tab = this.current;
+    const tab = this.shown;
     if (!tab) return;
     if (update.docChanged) {
       this.callbacks.onDirty(tab);
@@ -205,12 +222,21 @@ export class EditorHost {
     return this.current;
   }
 
+  isShowing(tab: Tab): boolean {
+    return this.current === tab && this.shown === tab;
+  }
+
+  isLoading(tab: Tab): boolean {
+    return this.current === tab && this.host.classList.contains('is-loading');
+  }
+
   snapshot(): void {
-    if (!this.current) return;
-    this.callbacks.onState(this.current, this.view.state, this.view.scrollDOM.scrollTop);
+    if (!this.shown) return;
+    this.callbacks.onState(this.shown, this.view.state, this.view.scrollDOM.scrollTop);
   }
 
   async show(tab: Tab, project: ProjectSource): Promise<void> {
+    if (this.current) this.setSyntaxDiagnostics(this.current, []);
     this.snapshot();
     this.current = tab;
     this.loadToken++;
@@ -219,6 +245,7 @@ export class EditorHost {
 
     if (tab.state) {
       this.view.setState(tab.state);
+      this.shown = tab;
       this.restoreScroll(tab);
       this.reportCursor();
       this.host.classList.remove('is-loading');
@@ -239,6 +266,7 @@ export class EditorHost {
       const state = EditorState.create({ doc: content, extensions });
       tab.state = state;
       this.view.setState(state);
+      this.shown = tab;
       this.restoreScroll(tab);
       this.reportCursor();
       this.host.classList.remove('is-loading');
@@ -250,6 +278,7 @@ export class EditorHost {
         doc: `${t('error.openFile')}\n\n${message}`,
         extensions: [...baseExtensions, EditorState.readOnly.of(true)],
       });
+      this.shown = null;
       this.view.setState(state);
       this.host.classList.remove('is-loading');
     }
@@ -257,7 +286,7 @@ export class EditorHost {
 
   private restoreScroll(tab: Tab): void {
     requestAnimationFrame(() => {
-      this.view.scrollDOM.scrollTop = tab.scrollTop || 0;
+      if (this.isShowing(tab)) this.view.scrollDOM.scrollTop = tab.scrollTop || 0;
     });
   }
 
@@ -300,12 +329,85 @@ export class EditorHost {
     }
   }
 
-  goToLine(lineNumber: number): void {
-    const total = this.view.state.doc.lines;
-    const line = this.view.state.doc.line(Math.max(1, Math.min(total, lineNumber)));
+  getJavaScriptSyntaxDiagnostics(tab: Tab, message: string): SyntaxIssue[] | null {
+    const language = syntaxLanguageFor(tab.path);
+    if (!this.isShowing(tab) || (language !== 'javascript' && language !== 'typescript')) return null;
+    const state = this.view.state;
+    const tree = ensureSyntaxTree(state, state.doc.length, 10);
+    if (!tree) return null;
+    const diagnostics: SyntaxIssue[] = [];
+    tree.iterate({
+      enter: ({ type, from, to }) => {
+        if (!type.isError) return;
+        const start = state.doc.lineAt(from);
+        const end = state.doc.lineAt(to);
+        diagnostics.push({
+          line: start.number,
+          column: from - start.from + 1,
+          endLine: end.number,
+          endColumn: to - end.from + 1,
+          message,
+        });
+        return false;
+      },
+    });
+    return diagnostics;
+  }
+
+  setSyntaxDiagnostics(tab: Tab, diagnostics: readonly SyntaxIssue[]): void {
+    if (!this.isShowing(tab)) return;
+    const state = this.view.state;
+    const enabled = diagnosticsCompartment.get(state) === this.diagnosticsExtension;
+    if (!diagnostics.length) {
+      if (enabled) this.view.dispatch({ effects: diagnosticsCompartment.reconfigure([]) });
+      return;
+    }
+    const markers = diagnostics.map((diagnostic): Diagnostic => {
+      const from = documentPosition(state, diagnostic.line, diagnostic.column);
+      let to = from;
+      if (diagnostic.endColumn !== undefined) {
+        const end = documentPosition(state, diagnostic.endLine ?? diagnostic.line, diagnostic.endColumn);
+        to = Math.max(from, end);
+      }
+      if (to === from) {
+        const line = state.doc.lineAt(from);
+        const point = line.text.codePointAt(from - line.from);
+        if (point !== undefined) to += point > 0xffff ? 2 : 1;
+      }
+      return { from, to, severity: 'error', message: diagnostic.message };
+    });
+    const setMarkers = setDiagnosticsEffect.of(markers);
+    const effects = enabled ? setMarkers : [diagnosticsCompartment.reconfigure(this.diagnosticsExtension), setMarkers];
+    this.view.dispatch({ effects });
+  }
+
+  goToLine(lineNumber: number, column = 1): void {
+    this.goToPosition(documentPosition(this.view.state, lineNumber, column));
+  }
+
+  goToError(tab: Tab, direction: 1 | -1): boolean {
+    if (!this.isShowing(tab)) return false;
+    const state = this.view.state;
+    const caret = state.selection.main.head;
+    let closest: number | undefined;
+    let wrap: number | undefined;
+    forEachDiagnostic(state, (diagnostic, position) => {
+      if (diagnostic.severity !== 'error') return;
+      if (wrap === undefined || (position - wrap) * direction < 0) wrap = position;
+      if ((position - caret) * direction > 0 && (closest === undefined || (position - closest) * direction < 0)) {
+        closest = position;
+      }
+    });
+    const target = closest ?? wrap;
+    if (target === undefined) return false;
+    this.goToPosition(target);
+    return true;
+  }
+
+  private goToPosition(position: number): void {
     this.view.dispatch({
-      selection: { anchor: line.from },
-      effects: EditorView.scrollIntoView(line.from, { y: 'center' }),
+      selection: { anchor: position },
+      effects: EditorView.scrollIntoView(position, { y: 'center' }),
     });
     this.view.focus();
   }

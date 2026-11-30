@@ -73,7 +73,7 @@ This is the first working core. It already opens as a PWA, reads and writes GitH
 - **Editor.** Syntax highlighting for JS/TS, HTML, CSS, Python, PHP, JSON, Markdown, YAML; CodeMirror search and completion; `Ctrl/Cmd+S`; autosave for demo, local and GitHub working copies.
 - **Prettier.** `Ctrl/Cmd+Shift+F` for JS/TS, HTML, CSS, JSON, Markdown, YAML. Plugins load lazily in a separate chunk.
 - **GitHub read/write.** Tree through the Git Trees API, files through Blobs, editable GitHub working copies, commit and push through the Git Data API.
-- **Capability Center** (`Alt+4`): Python (Pyodide, real execution), PHP/Jupyter (planned), Local agent, Remote agent, GitHub.
+- **Capability Center** (`Alt+4`). Cards follow the active file, then project markers such as `composer.json`, `pyproject.toml` and `tsconfig.json`. It offers syntax checking, browser Python execution, and local agent connection checks.
 
 ![Capability Center](docs/screenshot-capabilities.png)
 
@@ -81,7 +81,7 @@ This is the first working core. It already opens as a PWA, reads and writes GitH
 - **Publish to GitHub.** Create an empty repository, add the initial commit and push without leaving the editor. Connect an existing repository the same way.
 - **Diff in the main area.** Click a changed file to compare the working copy with local `HEAD`, `origin/<branch>`, or any commit from the picker.
 
-- **Python in the browser.** Pyodide is downloaded from a CDN on demand (~7 MB), cached by the browser, and exposed as a console.
+- **Python in the browser.** Pyodide is downloaded from a CDN on demand (~7 MB) and runs in a worker with a console.
 - **Command palette** (`Ctrl/Cmd+K`): commands, project files, quick actions.
 - **PWA.** Manifest, service worker, shell cache, offline mode, install button, update notice.
 - **Panels pinned to the edges.** Every extra window opens and closes from a fixed icon on the left, right or bottom edge. Panels take no space until opened.
@@ -111,6 +111,22 @@ Use `npm run build` and `npm run preview` to test PWA installation and the servi
 
 Run `node website/build.mjs` to generate the project website in `website/dist`.
 
+## Optional tools
+
+Open **Capabilities** (`Alt+4`) and enable the syntax checker for your language. Daymark checks the active file as you edit and underlines syntax errors in the editor. Click the error count in the editor’s upper-right corner to open **Problems** (`Alt+7`). Select a result there or click a red marker on the editor scrollbar to jump to the error. The source stays in the browser. JavaScript, JSX, TypeScript and TSX use the editor’s grammar. PHP loads a separate PHP parser, and Python loads CPython through Pyodide to compile the file for syntax diagnostics.
+
+An enabled tool lasts for the current session. Select **Load on startup** on a card to restore that tool after the editor opens. The local agent’s startup option checks whether it is already running. Browser Python runs on demand in a separate worker from its syntax checker.
+
+**TypeScript types (tsc)** is off by default and supports **Load on startup**. The checker loads the TypeScript 6.0.3 compiler and its standard type definitions in a worker. It follows `tsconfig.json` and project references, uses compiler defaults when no configuration is present and runs in `noEmit` mode. **Problems** groups project diagnostics by file. `F2` and `Shift+F2` move between errors in the current file.
+
+The check uses current text from open editors, including unsaved edits. For a local project, Daymark can read type declarations and package metadata from accessible `node_modules` folders inside the selected folder. For a GitHub project, dependency types come from the repository and its Daymark working copy. Packages that ship JavaScript alone may be reported as unresolved.
+
+Откройте «Возможности» (`Alt+4`) и включите проверку нужного языка. Редактор подчеркнёт синтаксические ошибки в текущем файле. Нажмите на счётчик ошибок в правом верхнем углу редактора, чтобы открыть панель «Проблемы» (`Alt+7`). Чтобы перейти к ошибке, выберите её в списке или нажмите на красную отметку на полосе прокрутки редактора. Для перехода к следующей ошибке нажмите `F2`, к предыдущей — `Shift+F2`. В macOS также работают `Control+Command+↓` и `Control+Command+↑`. Проверка JavaScript и TypeScript использует парсер редактора, PHP и Python загружают отдельные инструменты. Если инструмент нужен при каждом запуске, отметьте «Загружать при запуске» на его карточке.
+
+«Типы TypeScript (tsc)» по умолчанию выключены. На карточке можно включить «Загружать при запуске». Компилятор и стандартные объявления типов загружаются в отдельный воркер. Компилятор учитывает `tsconfig.json` и ссылки на другие проекты, при отсутствии конфигурации использует стандартные настройки и работает в режиме `noEmit`. Панель «Проблемы» группирует диагностику проекта по файлам. `F2` и `Shift+F2` перемещают между ошибками текущего файла.
+
+Проверка учитывает несохранённые правки в открытых файлах. В локальном проекте Daymark читает объявления типов и метаданные из доступных каталогов `node_modules` внутри выбранной папки. Для проекта GitHub объявления типов берутся из репозитория и его рабочей копии в Daymark. Для зависимостей, содержащих только JavaScript, компилятор может сообщить об ошибке разрешения модуля.
+
 ## Keyboard shortcuts
 
 | Action | Keys |
@@ -128,6 +144,8 @@ Run `node website/build.mjs` to generate the project website in `website/dist`.
 | Console | `Alt + 5` |
 | Terminal | `Alt + 6` |
 | Problems | `Alt + 7` |
+| Next error | `F2`, or `Control + Command + ↓` on macOS |
+| Previous error | `Shift + F2`, or `Control + Command + ↑` on macOS |
 | Run | `Alt + 8` |
 | Outline | `Alt + 0` |
 | About | `Alt + 9` |
@@ -163,14 +181,16 @@ Daymark Core (static PWA)
     └─ diff: HEAD / origin / any commit
         │
   CapabilityManager
-    ├─ BrowserCapability: Pyodide, php-wasm, Jupyter (on demand)
+    ├─ Syntax checks: editor grammars, PHP parser worker, CPython compile worker
+    ├─ TypeScript project check: compiler worker
+    ├─ Browser runtimes: Pyodide worker, PHP and Jupyter planned
     ├─ AgentCapability: local/remote FastAPI agent (next step)
     └─ Integration: GitHub REST
 ```
 
-- The core never waits for a heavy capability: Pyodide and Prettier are dynamic chunks. Git objects are created only on Commit/Push, never during startup.
+- The core renders before starting any tools selected for autoload. Pyodide, the PHP parser, the TypeScript compiler and Prettier load separately. Git objects are created only on Commit/Push.
 - The `⚡` button in the right rail opens the Capability Center; cards show status, size, progress and actions.
-- The Python runtime is loaded from `pyodide/v314.0.8` and runs on the page thread in v0.1 (a dedicated Worker/origin is planned).
+- Pyodide loads from `pyodide/v314.0.8` into dedicated workers for syntax checking and console execution.
 - The service worker caches only the public shell and static assets; GitHub API and private data are never cached.
 - The design is an original theme with its own palette and icons, inspired by compact desktop IDEs but not copying JetBrains.
 
@@ -195,10 +215,10 @@ CJK fallbacks are deliberately placed after the system UI fonts, so Cyrillic and
 
 ## Performance budget
 
-- JS core: ~202 KB gzip (main chunk); CSS: ~11 KB gzip.
+- JS core: ~213 KB gzip (main chunk). CSS: ~12 KB gzip.
 - Prettier and language packs are separate lazy chunks, never on the first screen.
 - Local production preview: ~0.2 s to the first tabs; on 4G it depends on the network and CDN.
-- Rule: nothing heavy in the critical path; capabilities only after a user action.
+- Optional tools load after a user action or after the first paint when autoload is enabled.
 
 ## Roadmap
 
@@ -208,6 +228,8 @@ CJK fallbacks are deliberately placed after the system UI fonts, so Cyrillic and
 4. **PHP/Jupyter.** php-wasm and a cell-based notebook.
 5. **Tauri.** A sidecar started on demand for one-click power and offline work.
 
+Tools that fit the Capability Center include Python linting with Ruff, PHP static analysis with PHPStan, and project test runners through the local agent. Each tool can load independently and use the project’s own configuration once enabled.
+
 [Git panel UX and architecture](docs/git-ux.md)
 
 ## Security
@@ -215,7 +237,7 @@ CJK fallbacks are deliberately placed after the system UI fonts, so Cyrillic and
 - The GitHub PAT is stored in `localStorage` on this device by explicit choice, so the account survives reloads. Anyone with access to this browser profile can use it; the account dialog has **Forget token**, and tokens can be revoked on GitHub at any time.
 - The token is never sent anywhere except `api.github.com`; it is not put in URLs or cached by the service worker.
 - Normal pushes only touch the selected branch and are fast-forward only. The single exception is the one-time bootstrap of a repository with no commits: Daymark verifies that the temporary tree contains only `.gitkeep`, then force-replaces it with the real root commit.
-- User Python code in v0.1 runs in the page context. Do not run untrusted code; a dedicated worker/origin comes next.
+- Python console code runs in a worker on the same origin as Daymark. Run code you trust.
 - The service worker never caches API responses or private data.
 
 ## Credits

@@ -28,12 +28,27 @@ export interface ProjectMeta {
   lastOpened?: number;
 }
 
+interface ProjectFileHandle {
+  name: string;
+  kind: 'file';
+  getFile(): Promise<File>;
+}
+
+export interface ProjectDirectoryHandle {
+  name: string;
+  kind: 'directory';
+  values(): AsyncIterableIterator<ProjectDirectoryHandle | ProjectFileHandle>;
+  getDirectoryHandle(name: string): Promise<ProjectDirectoryHandle>;
+}
+
 export interface ProjectSource extends ProjectMeta {
   tree: FileNode;
   files: string[];
-  readFile(path: string): Promise<string>;
+  readFile(path: string, signal?: AbortSignal): Promise<string>;
   writeFile?(path: string, content: string): Promise<void>;
   createFile?(path: string, content: string): Promise<void>;
+  /** The selected folder, also used to read optional dependencies outside the index. */
+  readonly localDirectory?: ProjectDirectoryHandle;
   /** Paths changed in a local working-copy overlay (GitHub projects). */
   modifiedPaths?(): Set<string>;
   readOnly?: boolean;
@@ -54,7 +69,7 @@ export interface Capability {
   id: string;
   name: string;
   description: string;
-  kind: 'browser' | 'agent' | 'integration';
+  kind: 'browser' | 'checker' | 'light' | 'agent' | 'integration';
   sizeLabel: string;
   icon: string;
   status: CapabilityStatus;
@@ -62,6 +77,7 @@ export interface Capability {
   detail?: string;
   action?: string;
   planned?: boolean;
+  autoload?: boolean;
 }
 
 export interface OutlineItem {
@@ -87,10 +103,8 @@ export interface AppState {
   searchQuery: string;
   treeExpanded: Set<string>;
   activePath: string | null;
-  capabilities: Capability[];
   consoleLines: { text: string; kind: 'out' | 'err' | 'in' | 'sys' }[];
   pythonReady: boolean;
-  pythonBusy: boolean;
   cursor: { line: number; col: number };
   selection: number;
   language: string;

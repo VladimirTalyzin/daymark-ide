@@ -3,7 +3,11 @@ import { icon, brandMark } from './icons';
 import { ProjectManager, buildTree, projectInitial, recentSubtitle, type RecentProject } from './projects';
 import { TabManager } from './tabs';
 import { EditorHost } from './editor';
-import { CapabilityManager } from './capabilities';
+import { CapabilityManager, isSyntaxCapability, PROJECT_TYPES_CAPABILITY, syntaxCapabilityId, syntaxLanguageFromCapability } from './capabilities';
+import { sortCapabilities, syntaxLanguageFor, type FileSyntaxLanguage } from './capability-context';
+import { isTypeScriptInput } from './services/project-typescript-paths';
+import type { ProjectTypeDiagnostic } from './services/project-typescript';
+import type { SyntaxIssue } from './services/syntax';
 import { PwaController } from './services/pwa';
 import { ThemeController, type ThemeMode } from './theme';
 import { i18n, t, LOCALE_LABELS, LOCALE_SHORT, type LanguageMode, type Locale, type MessageKey } from './i18n';
@@ -41,6 +45,11 @@ interface MenuAction {
   hint?: string;
   danger?: boolean;
   run: () => void | Promise<void>;
+}
+
+interface ProjectTypeResult {
+  byPath: Map<string, ProjectTypeDiagnostic[]>;
+  skipped: string[];
 }
 
 interface Els {
@@ -90,6 +99,16 @@ interface Els {
 
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
 const mod = isMac ? '⌘' : 'Ctrl';
+const nextErrorKeys = isMac ? '⌃⌘↓ / F2' : 'F2';
+const previousErrorKeys = isMac ? '⌃⌘↑ / ⇧F2' : 'Shift+F2';
+
+function errorShortcutDirection(event: KeyboardEvent): 1 | -1 | undefined {
+  if (event.key === 'F2' && !event.altKey && !event.ctrlKey && !event.metaKey) return event.shiftKey ? -1 : 1;
+  if (isMac && event.ctrlKey && event.metaKey && !event.altKey && !event.shiftKey) {
+    if (event.key === 'ArrowDown') return 1;
+    if (event.key === 'ArrowUp') return -1;
+  }
+}
 
 export class App {
   readonly state: AppState;
@@ -111,6 +130,16 @@ export class App {
   private paletteIndex = 0;
   private outlineItems: OutlineItem[] = [];
   private outlineTimer: number | undefined;
+  private syntaxTimer: number | undefined;
+  private syntaxRevision = 0;
+  private syntaxResult: { tab: Tab; issues: SyntaxIssue[] } | null = null;
+  private editorLoad: Promise<void> | null = null;
+  private projectTypeInput: typeof import('./services/project-typescript-input') | undefined;
+  private projectTypeTimer: number | undefined;
+  private projectTypeController: AbortController | undefined;
+  private projectTypeJob: Promise<ProjectTypeResult> | null = null;
+  private projectTypeResult: ProjectTypeResult | null = null;
+  private projectTypeError = '';
   private saveTimers = new Map<string, number>();
   private statusTimer: number | undefined;
   private tabObserver: ResizeObserver | null = null;
@@ -153,12 +182,10 @@ export class App {
       searchQuery: '',
       treeExpanded: new Set(['']),
       activePath: null,
-      capabilities: [],
       consoleLines: [
         { text: t('cap.console.banner'), kind: 'sys' },
       ],
       pythonReady: false,
-      pythonBusy: false,
       cursor: { line: 1, col: 1 },
       selection: 1,
       language: 'Plain text',
@@ -188,17 +215,16 @@ export class App {
       },
       onDirty: (tab) => this.onEditorDirty(tab),
       onCursor: (line, col, selection) => this.onCursor(line, col, selection),
+      onOpenProblems: () => {
+        this.openPanel('problems');
+        this.els.bottomBody.querySelector<HTMLButtonElement>('.problem-row')?.focus();
+      },
     });
     this.capabilities = new CapabilityManager({
-      onChange: () => {
-        this.state.capabilities = this.capabilities.list();
-        if (this.state.rightPanel === 'capabilities') this.renderCapabilities();
-        this.renderCapPill();
-      },
+      onChange: (id) => this.onCapabilityChanged(id),
       onOutput: (text, kind) => this.onPythonOutput(text, kind),
-      onReady: (id) => this.onCapabilityReady(id),
+      onPythonReady: () => this.onPythonReady(),
     });
-    this.state.capabilities = this.capabilities.list();
     this.pwa = new PwaController({
       onInstallAvailable: () => {
         this.state.installAvailable = true;
@@ -226,6 +252,7 @@ export class App {
     this.bindGlobalEvents();
     this.bindTabResize();
     this.renderAll();
+    requestAnimationFrame(() => requestAnimationFrame(() => this.capabilities.enableAutoloaded()));
     const unavailable = await this.projects.restoreLast();
     if (unavailable && !this.state.project) {
       this.unavailableProject = unavailable;
@@ -539,6 +566,8 @@ export class App {
     this.updateLanguageUi();
     this.renderCapPill();
     if (this.diffOpen) void this.renderDiffPanel();
+    const language = syntaxLanguageFor(this.state.activePath);
+    if (language === 'javascript' || language === 'typescript') this.scheduleSyntaxCheck();
   }
 
   private setLanguage(mode: LanguageMode): void {
@@ -636,13 +665,13 @@ export class App {
   }
 
   private renderCapPill(): void {
-    const python = this.capabilities.get('python');
-    const agent = this.capabilities.get('agent-local');
+    const python = this.capabilities.getStatus('python');
+    const agent = this.capabilities.getStatus('agent-local');
     let label = t('status.cap.core');
     let cls = 'core';
-    if (python?.status === 'ready') { label = t('status.cap.python'); cls = 'python'; }
-    else if (agent?.status === 'ready') { label = t('status.cap.agent'); cls = 'agent'; }
-    else if (python?.status === 'downloading' || python?.status === 'starting') { label = t('status.cap.busy'); cls = 'busy'; }
+    if (python === 'ready') { label = t('status.cap.python'); cls = 'python'; }
+    else if (agent === 'ready') { label = t('status.cap.agent'); cls = 'agent'; }
+    else if (python === 'starting') { label = t('status.cap.busy'); cls = 'busy'; }
     this.els.capPill.className = `cap-pill ${cls}`;
     this.els.capPill.innerHTML = `<span class="cap-pill-dot"></span><span>${label}</span>`;
   }
@@ -680,7 +709,6 @@ export class App {
     const open = this.state.leftPanel === panel || this.state.rightPanel === panel || this.state.bottomPanel === panel;
     if (open) this.renderPanel(panel);
     if (panel === 'files') this.renderTree();
-    if (panel === 'capabilities') this.renderCapabilities();
     if (panel === 'outline') this.renderOutline();
     if (panel === 'console' && open) setTimeout(() => this.focusConsoleInput(), 30);
   }
@@ -928,6 +956,7 @@ export class App {
     this.closePopover();
     this.unavailableProject = null;
     this.state.project = project;
+    this.scheduleProjectTypeCheck(0, true);
     this.git = null;
     this.gitLoading = false;
     this.gitError = '';
@@ -960,6 +989,7 @@ export class App {
 
     this.tabs.reset();
     this.openInitialFiles(project);
+    if (!this.tabs.active) this.refreshFileTools();
   }
 
   private openInitialFiles(project: ProjectSource): void {
@@ -1015,10 +1045,12 @@ export class App {
   private onTabsChanged(): void {
     if (this.diffOpen) this.closeDiff();
     const active = this.tabs.active;
+    const contextChanged = this.state.activePath !== (active?.path ?? null);
     this.state.activePath = active?.path ?? null;
     if (active) {
       this.state.language = languageLabel(active.path);
-      this.state.indent = ['py', 'php'].includes(active.path.split('.').pop() ?? '') ? '4' : '2';
+      const language = syntaxLanguageFor(active.path);
+      this.state.indent = language === 'python' || language === 'php' ? '4' : '2';
       this.expandTo(active.path);
       this.els.editorWrap.classList.add('has-tab');
     } else {
@@ -1034,6 +1066,7 @@ export class App {
     this.saveTabsNow();
     if (this.state.rightPanel === 'outline') this.scheduleOutline();
     this.syncEditor();
+    if (contextChanged) this.refreshFileTools();
   }
 
   private renderTabs(): void {
@@ -1094,13 +1127,18 @@ export class App {
     const tab = this.tabs.active;
     const project = this.state.project;
     if (!tab || !project) {
+      const editorTab = this.editor.activeTab;
+      if (editorTab) this.editor.setSyntaxDiagnostics(editorTab, []);
       this.els.editorWrap.classList.remove('has-tab');
       return;
     }
     this.els.editorWrap.classList.add('has-tab');
     if (this.editor.activeTab === tab) return;
-    void this.editor.show(tab, project).then(() => {
+    this.editorLoad = this.editor.show(tab, project).then(() => {
+      if (this.tabs.active !== tab) return;
       this.scheduleOutline();
+      this.scheduleSyntaxCheck();
+      this.applyEditorDiagnostics();
     });
   }
 
@@ -1149,7 +1187,7 @@ export class App {
       return;
     }
     try {
-      const value = this.editor.activeTab?.path === tab.path ? this.editor.getValue() : tab.state?.doc.toString();
+      const value = this.editor.isShowing(tab) ? this.editor.getValue() : tab.state?.doc.toString();
       if (value === undefined) return;
       await project.writeFile(tab.path, value);
       this.tabs.setDirty(tab.path, false);
@@ -1190,6 +1228,13 @@ export class App {
   private onEditorDirty(tab: Tab): void {
     this.tabs.setDirty(tab.path, true);
     this.scheduleSave(tab);
+    const language = syntaxLanguageFor(tab.path);
+    if (tab === this.tabs.active && language && this.capabilities.getStatus(syntaxCapabilityId(language)) === 'ready') {
+      this.scheduleSyntaxCheck(350);
+    }
+    if (this.capabilities.getStatus(PROJECT_TYPES_CAPABILITY) === 'ready' && isTypeScriptInput(tab.path)) {
+      this.scheduleProjectTypeCheck(700);
+    }
   }
 
   private onCursor(line: number, col: number, selection: number): void {
@@ -1471,7 +1516,7 @@ export class App {
       h('button', {
         class: 'status-cap', title: t('titlebar.capabilities'),
         onclick: () => this.openPanel('capabilities'),
-      }, h('span', { html: icon('zap', 11) }), h('span', { text: this.capabilities.get('python')?.status === 'ready' ? t('cap.console.ready') : t('status.cap.core') })),
+      }, h('span', { html: icon('zap', 11) }), h('span', { text: this.state.pythonReady ? t('cap.console.ready') : t('status.cap.core') })),
     );
 
     this.els.statusRight.append(
@@ -1509,7 +1554,7 @@ export class App {
     this.outlineItems = [];
     const tab = this.tabs.active;
     if (!tab) return;
-    const text = this.editor.activeTab?.path === tab.path ? this.editor.getValue() : tab.state?.doc.toString() ?? '';
+    const text = this.editor.isShowing(tab) ? this.editor.getValue() : tab.state?.doc.toString() ?? '';
     if (!text) return;
     const path = tab.path.toLowerCase();
     const items: OutlineItem[] = [];
@@ -2230,10 +2275,12 @@ export class App {
     this.diffError = '';
     this.els.diffPanel.hidden = false;
     this.els.editorWrap.classList.add('diff-open');
+    this.refreshFileTools();
     await this.renderDiffPanel();
   }
 
   private closeDiff(): void {
+    const wasOpen = this.diffOpen;
     this.diffOpen = false;
     this.diffPath = null;
     this.diffError = '';
@@ -2245,6 +2292,7 @@ export class App {
       this.els.editorWrap.classList.remove('diff-open');
       clear(this.els.diffPanel);
     }
+    if (wasOpen) this.refreshFileTools();
   }
 
   private async renderDiffPanel(): Promise<void> {
@@ -2549,6 +2597,12 @@ export class App {
   }
 
   private renderCapabilities(body = this.els.rightBody, actions = this.els.rightActions): void {
+    const scrollTop = body.scrollTop;
+    const focused = document.activeElement instanceof HTMLElement && body.contains(document.activeElement)
+      ? document.activeElement
+      : null;
+    const focusedCard = focused?.closest<HTMLElement>('.cap-card')?.dataset.cap;
+    const focusedControl = focused?.dataset.capControl;
     clear(actions);
     actions.append(h('span', { class: 'core-chip', text: t('cap.coreChip') }));
     clear(body);
@@ -2559,8 +2613,13 @@ export class App {
       ),
     );
     const list = h('div', { class: 'cap-list' });
-    for (const cap of this.capabilities.list()) list.append(this.capabilityCard(cap));
+    const capabilities = sortCapabilities(this.capabilities.list(), this.diffPath ?? this.state.activePath, this.state.project);
+    for (const cap of capabilities) list.append(this.capabilityCard(cap));
     body.append(list);
+    body.scrollTop = scrollTop;
+    if (focusedCard && focusedControl) {
+      list.querySelector<HTMLElement>(`[data-cap="${focusedCard}"] [data-cap-control="${focusedControl}"]`)?.focus({ preventScroll: true });
+    }
   }
 
   private capabilityCard(cap: Capability): HTMLElement {
@@ -2568,37 +2627,70 @@ export class App {
     const progress = h('div', { class: 'cap-progress' }, h('div', { class: 'cap-progress-bar', style: `width:${Math.round((cap.progress || 0) * 100)}%` }));
     const status = h('span', { class: `cap-status ${cap.status}`, text: this.capStatusLabel(cap.status) });
     const actions = h('div', { class: 'cap-actions' });
+    const kinds: Record<Capability['kind'], MessageKey> = {
+      browser: 'cap.kind.wasm', checker: 'cap.kind.checker', light: 'cap.kind.light',
+      agent: 'cap.kind.agent', integration: 'cap.kind.integration',
+    };
     const title = h('div', { class: 'cap-title-row' },
       h('span', { class: 'cap-icon', html: icon(cap.icon, 16) }),
       h('span', { class: 'cap-name', text: cap.name }),
-      h('span', { class: 'cap-kind', text: t(cap.kind === 'browser' ? 'cap.kind.wasm' : cap.kind === 'agent' ? 'cap.kind.agent' : 'cap.kind.integration') }),
+      h('span', { class: 'cap-kind', text: t(kinds[cap.kind]) }),
     );
     let command: HTMLElement | null = null;
     const meta = h('div', { class: 'cap-meta' },
       status,
       h('span', { class: 'cap-size', text: cap.sizeLabel }),
-      cap.detail ? h('span', { class: 'cap-detail', text: cap.detail }) : null,
+      cap.detail ? h('span', { class: 'cap-detail', text: cap.detail, title: cap.detail }) : null,
     );
 
-    if (cap.id === 'python') {
+    if (cap.id === PROJECT_TYPES_CAPABILITY) {
+      const active = cap.status === 'ready' || cap.status === 'starting';
+      actions.append(h('button', {
+        class: `btn ${active ? 'btn-ghost' : 'btn-primary'} small`, dataset: { capControl: 'toggle' },
+        onclick: () => active ? this.capabilities.disableProjectTypes() : void this.capabilities.enableProjectTypes(),
+      }, icon(active ? 'close' : 'download', 13),
+      active ? t('common.disable') : t(cap.status === 'error' ? 'cap.button.retry' : 'cap.button.enable')));
+      if (cap.status === 'ready') {
+        actions.append(h('button', {
+          class: 'btn btn-ghost small', dataset: { capControl: 'problems' }, onclick: () => this.openPanel('problems'),
+        }, t('rail.problems')));
+      }
+    } else if (isSyntaxCapability(cap.id)) {
+      const language = syntaxLanguageFromCapability(cap.id);
+      const active = cap.status === 'ready' || cap.status === 'starting';
+      actions.append(h('button', {
+        class: `btn ${active ? 'btn-ghost' : 'btn-primary'} small`,
+        dataset: { capControl: 'toggle' },
+        onclick: () => active ? this.capabilities.disableSyntax(language) : void this.capabilities.enableSyntax(language),
+      }, icon(active ? 'close' : cap.kind === 'light' ? 'check' : 'download', 13),
+      active ? t('common.disable') : t(cap.status === 'error' ? 'cap.button.retry' : 'cap.button.enable')));
+      if (cap.status === 'ready') {
+        actions.append(h('button', {
+          class: 'btn btn-ghost small', dataset: { capControl: 'problems' }, onclick: () => this.openPanel('problems'),
+        }, t('rail.problems')));
+      }
+    } else if (cap.id === 'python') {
       if (cap.status === 'ready') {
         actions.append(
-          h('button', { class: 'btn btn-primary small', onclick: () => this.openPanel('console') }, icon('code', 13), t('cap.button.console')),
-          h('button', { class: 'btn btn-ghost small', onclick: () => this.capabilities.resetPython() }, t('common.disable')),
+          h('button', { class: 'btn btn-primary small', dataset: { capControl: 'console' }, onclick: () => this.openPanel('console') }, icon('code', 13), t('cap.button.console')),
+          h('button', { class: 'btn btn-ghost small', dataset: { capControl: 'toggle' }, onclick: () => this.capabilities.resetPython() }, t('common.disable')),
         );
       } else if (cap.status === 'downloading' || cap.status === 'starting') {
-        actions.append(h('button', { class: 'btn btn-ghost small', disabled: true }, icon('refresh', 13), t('cap.button.loading')));
+        actions.append(h('button', {
+          class: 'btn btn-ghost small', dataset: { capControl: 'toggle' }, onclick: () => this.capabilities.resetPython(),
+        }, icon('close', 13), t('common.disable')));
       } else {
         actions.append(h('button', {
           class: 'btn btn-primary small',
-          onclick: () => { void this.capabilities.enablePython(); this.renderCapabilities(); },
+          dataset: { capControl: 'toggle' }, onclick: () => void this.capabilities.enablePython(),
         }, icon('download', 13), cap.status === 'error' ? t('cap.button.retry') : t('cap.button.enable')));
       }
     } else if (cap.id === 'agent-local') {
       actions.append(
         h('button', {
           class: 'btn btn-primary small',
-          onclick: () => { void this.capabilities.checkAgent().then((ok) => { if (!ok) this.showToast(t('cap.toast.agentNotResponding'), 'info'); this.renderCapabilities(); }); },
+          disabled: cap.status === 'starting', dataset: { capControl: 'check' },
+          onclick: () => { void this.capabilities.checkAgent().then((ok) => { if (!ok) this.showToast(t('cap.toast.agentNotResponding'), 'info'); }); },
         }, icon('plug', 13), cap.status === 'ready' ? t('cap.button.checkAgain') : t('cap.button.check')),
         h('button', { class: 'btn btn-ghost small', onclick: () => void this.copyText(this.capabilities.commandForAgent()) }, icon('copy', 13), t('cap.button.command')),
       );
@@ -2610,6 +2702,15 @@ export class App {
     }
 
     card.append(title, h('p', { class: 'cap-desc', text: cap.description }), progress, meta, actions);
+    if (cap.autoload !== undefined) {
+      const label = t(cap.id === 'agent-local' ? 'cap.autoloadAgent' : 'cap.autoload');
+      const checkbox = h('input', {
+        type: 'checkbox', dataset: { capControl: 'autoload' }, 'aria-label': `${cap.name} · ${label}`,
+      });
+      checkbox.checked = cap.autoload;
+      checkbox.addEventListener('change', () => this.capabilities.setAutoload(cap.id, checkbox.checked));
+      card.append(h('label', { class: 'cap-autoload' }, checkbox, h('span', { text: label })));
+    }
     if (command) card.append(command);
     return card;
   }
@@ -2633,6 +2734,8 @@ export class App {
       [`${mod} W`, t('info.shortcut.close')],
       [`${mod} ⇧ P`, t('info.shortcut.pin')],
       [`${mod} ⇧ F`, t('info.shortcut.format')],
+      [nextErrorKeys, t('problems.next')],
+      [previousErrorKeys, t('problems.previous')],
       ['Alt 1…4', t('info.shortcut.left')],
       ['Alt 5…8', t('info.shortcut.bottom')],
     ];
@@ -2654,7 +2757,7 @@ export class App {
   private renderBottomBody(panel: PanelId, body: HTMLElement, actions: HTMLElement): void {
     if (panel === 'console') { this.renderConsole(body, actions); return; }
     if (panel === 'terminal') { this.renderTerminal(body, actions); return; }
-    if (panel === 'problems') { this.renderProblems(body); return; }
+    if (panel === 'problems') { this.renderProblems(body, actions); return; }
     this.renderRun(body);
   }
 
@@ -2704,9 +2807,9 @@ export class App {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       this.state.consoleLines.push({ text: message, kind: 'err' });
-      this.renderConsole();
+      if (this.state.bottomPanel === 'console') this.renderConsole();
     } finally {
-      setTimeout(() => this.focusConsoleInput(), 30);
+      if (this.state.bottomPanel === 'console') setTimeout(() => this.focusConsoleInput(), 30);
     }
   }
 
@@ -2726,16 +2829,29 @@ export class App {
     if (this.state.bottomPanel === 'console') this.renderConsole();
   }
 
-  private onCapabilityReady(id: string): void {
+  private onCapabilityChanged(id: string): void {
+    if (this.state.rightPanel === 'capabilities') this.renderCapabilities();
+    this.renderCapPill();
     if (id === 'python') {
-      this.state.pythonReady = true;
-      this.state.pythonBusy = false;
-      this.openPanel('console');
-      this.renderTitlebar();
+      this.state.pythonReady = this.capabilities.isPythonReady();
       this.renderStatus();
-      this.setStatus(t('cap.console.ready'), 'success');
-      this.showToast(t('toast.pythonReady'), 'success');
     }
+    if (id === PROJECT_TYPES_CAPABILITY) {
+      this.scheduleProjectTypeCheck(0, true);
+      this.applyEditorDiagnostics();
+      return;
+    }
+    const tab = this.tabs.active;
+    const language = syntaxLanguageFor(tab?.path ?? null);
+    if (!tab || !language || id !== syntaxCapabilityId(language)) return;
+    this.scheduleSyntaxCheck();
+    this.applyEditorDiagnostics();
+  }
+
+  private onPythonReady(): void {
+    this.openPanel('console');
+    this.setStatus(t('cap.console.ready'), 'success');
+    this.showToast(t('toast.pythonReady'), 'success');
   }
 
   private renderTerminal(body: HTMLElement, actions: HTMLElement): void {
@@ -2756,9 +2872,255 @@ export class App {
     );
   }
 
-  private renderProblems(body: HTMLElement): void {
+  private refreshFileTools(): void {
+    if (this.state.rightPanel === 'capabilities') this.renderCapabilities();
+    this.scheduleSyntaxCheck();
+    this.applyEditorDiagnostics();
+  }
+
+  private scheduleSyntaxCheck(delay = 0): void {
+    window.clearTimeout(this.syntaxTimer);
+    const revision = ++this.syntaxRevision;
+    const hadResult = this.syntaxResult !== null;
+    this.syntaxResult = null;
+    if (this.state.bottomPanel === 'problems' && (hadResult || delay === 0)) {
+      this.renderProblems(this.els.bottomBody, this.els.bottomActions);
+    }
+    const tab = this.tabs.active;
+    const language = syntaxLanguageFor(tab?.path ?? null);
+    if (!tab || !language || this.diffOpen || !this.editor.isShowing(tab) || this.capabilities.getStatus(syntaxCapabilityId(language)) !== 'ready') return;
+    this.syntaxTimer = window.setTimeout(() => void this.checkSyntax(tab, language, revision), delay);
+  }
+
+  private async checkSyntax(tab: Tab, language: FileSyntaxLanguage, revision: number): Promise<void> {
+    try {
+      const issues = language === 'php' || language === 'python'
+        ? await this.capabilities.checkSyntax(language, this.editor.getValue())
+        : this.editor.getJavaScriptSyntaxDiagnostics(tab, t('problems.syntaxError'));
+      if (revision !== this.syntaxRevision || this.tabs.active !== tab) return;
+      if (issues === null) {
+        this.syntaxTimer = window.setTimeout(() => void this.checkSyntax(tab, language, revision), 120);
+        return;
+      }
+      this.syntaxResult = { tab, issues };
+      this.applyEditorDiagnostics();
+      if (this.state.bottomPanel === 'problems') this.renderProblems(this.els.bottomBody, this.els.bottomActions);
+    } catch {
+      // A stopped or failed worker updates its capability status and invalidates this revision.
+    }
+  }
+
+  private scheduleProjectTypeCheck(delay = 0, refreshDependencies = false): void {
+    const wasPending = Boolean(this.projectTypeController);
+    window.clearTimeout(this.projectTypeTimer);
+    this.projectTypeController?.abort();
+    this.projectTypeController = undefined;
+    this.projectTypeResult = null;
+    this.projectTypeError = '';
+    const project = this.state.project;
+    const status = this.capabilities.getStatus(PROJECT_TYPES_CAPABILITY);
+    if (project && (refreshDependencies || status === 'idle')) this.projectTypeInput?.clearTypeScriptInputCache(project);
+    if (project && status === 'ready') {
+      const controller = new AbortController();
+      this.projectTypeController = controller;
+      this.projectTypeTimer = window.setTimeout(() => void this.runProjectTypeCheck(project, controller, refreshDependencies), delay);
+    }
+    if (this.state.bottomPanel === 'problems' && (delay === 0 || !wasPending)) {
+      this.renderProblems(this.els.bottomBody, this.els.bottomActions);
+    }
+  }
+
+  private async runProjectTypeCheck(project: ProjectSource, controller: AbortController, refreshDependencies: boolean): Promise<void> {
+    // The compiler worker handles one project snapshot at a time.
+    await this.projectTypeJob?.catch(() => undefined);
+    const { signal } = controller;
+    if (signal.aborted) return;
+
+    const job = this.collectProjectTypeResult(project, signal, refreshDependencies);
+    this.projectTypeJob = job;
+    try {
+      const result = await job;
+      if (!signal.aborted) this.projectTypeResult = result;
+    } catch (error) {
+      if (!signal.aborted) this.projectTypeError = error instanceof Error ? error.message : String(error);
+    } finally {
+      if (this.projectTypeJob === job) this.projectTypeJob = null;
+      if (!signal.aborted) {
+        this.projectTypeController = undefined;
+        this.applyEditorDiagnostics();
+        if (this.state.bottomPanel === 'problems') this.renderProblems(this.els.bottomBody, this.els.bottomActions);
+      }
+    }
+  }
+
+  private async collectProjectTypeResult(project: ProjectSource, signal: AbortSignal, refreshDependencies: boolean): Promise<ProjectTypeResult> {
+    this.projectTypeInput ??= await import('./services/project-typescript-input');
+    signal.throwIfAborted();
+    const overlays = new Map<string, string>();
+    for (const tab of this.tabs.tabs) {
+      if (tab.state && isTypeScriptInput(tab.path)) overlays.set(tab.path, tab.state.doc.toString());
+    }
+    const { files, skipped } = await this.projectTypeInput.collectTypeScriptInputs(project, overlays, signal, refreshDependencies);
+    signal.throwIfAborted();
+    const diagnostics = await this.capabilities.checkProjectTypes(files);
+    signal.throwIfAborted();
+    const byPath = new Map<string, ProjectTypeDiagnostic[]>();
+    for (const diagnostic of diagnostics) {
+      const path = diagnostic.path ?? '';
+      const entries = byPath.get(path);
+      if (entries) entries.push(diagnostic);
+      else byPath.set(path, [diagnostic]);
+    }
+    return { byPath, skipped };
+  }
+
+  private currentSyntaxIssues(tab: Tab): SyntaxIssue[] {
+    const compilerIssues = this.projectTypeResult?.byPath.get(tab.path);
+    if (this.syntaxResult?.tab !== tab || compilerIssues?.some((issue) => issue.syntax)) return [];
+    return this.syntaxResult.issues;
+  }
+
+  private applyEditorDiagnostics(): void {
+    const tab = this.tabs.active;
+    if (!tab || this.diffOpen || !this.editor.isShowing(tab)) return;
+    const issues = [...this.currentSyntaxIssues(tab)];
+    for (const issue of this.projectTypeResult?.byPath.get(tab.path) ?? []) {
+      if (issue.line !== undefined && issue.column !== undefined) {
+        issues.push({ ...issue, line: issue.line, column: issue.column, message: `TS${issue.code} ${issue.message}` });
+      }
+    }
+    this.editor.setSyntaxDiagnostics(tab, issues);
+  }
+
+  private renderProblems(body: HTMLElement, actions: HTMLElement): void {
     clear(body);
-    body.append(this.emptyState('check', t('problems.emptyTitle'), t('problems.emptyText')));
+    clear(actions);
+    const tab = this.tabs.active;
+    const project = this.state.project;
+    const typeStatus = this.capabilities.getStatus(PROJECT_TYPES_CAPABILITY);
+    if (project && typeStatus !== 'idle') {
+      const syntaxIssues = tab && !this.diffOpen ? this.currentSyntaxIssues(tab) : [];
+      if (tab && syntaxIssues.length) {
+        body.append(this.renderProblemList(tab.name, syntaxIssues, (line, column) => this.editor.goToLine(line, column)));
+      }
+      this.renderProjectTypeProblems(project, body, actions);
+      return;
+    }
+    const language = syntaxLanguageFor(tab?.path ?? null);
+    if (!tab || !language || this.diffOpen) {
+      body.append(this.emptyState('file-code', t('problems.noFileTitle'), t('problems.noFileText')));
+      return;
+    }
+    const status = this.capabilities.getStatus(syntaxCapabilityId(language));
+    if (status !== 'ready') {
+      const key = status === 'error' ? 'problems.failed' : status === 'starting' ? 'problems.loading' : 'problems.disabled';
+      body.append(this.emptyState('zap', t(key), t('problems.capabilitiesText')));
+      actions.append(h('button', {
+        class: 'btn btn-ghost small', onclick: () => this.openPanel('capabilities'),
+      }, t('rail.capabilities')));
+      return;
+    }
+    if (this.syntaxResult?.tab !== tab) {
+      const key = this.editor.isShowing(tab) ? 'problems.checking'
+        : this.editor.isLoading(tab) ? 'problems.waitingForFile' : 'problems.fileUnavailable';
+      body.append(h('div', { class: 'problem-status', role: 'status', text: t(key) }));
+      return;
+    }
+    const { issues } = this.syntaxResult;
+    if (!issues.length) {
+      body.append(this.emptyState('check', t('problems.emptyTitle'), t('problems.emptyText', { file: tab.name })));
+      return;
+    }
+    body.append(this.renderProblemList(tab.name, issues, (line, column) => this.editor.goToLine(line, column)));
+  }
+
+  private renderProjectTypeProblems(project: ProjectSource, body: HTMLElement, actions: HTMLElement): void {
+    const status = this.capabilities.getStatus(PROJECT_TYPES_CAPABILITY);
+    const section = h('section', { class: 'project-problems', 'aria-label': t('problems.projectLabel') },
+      h('div', { class: 'problem-section-title', text: t('problems.projectLabel') }));
+    body.append(section);
+    if (status === 'ready') {
+      actions.append(h('button', {
+        class: 'btn btn-ghost small', disabled: Boolean(this.projectTypeController),
+        onclick: () => { this.scheduleProjectTypeCheck(0, true); this.applyEditorDiagnostics(); },
+      }, icon('refresh', 13), t('problems.recheck')));
+    } else if (status === 'error') {
+      actions.append(h('button', {
+        class: 'btn btn-ghost small', onclick: () => void this.capabilities.enableProjectTypes(),
+      }, t('cap.button.retry')));
+    }
+
+    if (project.kind === 'github') {
+      section.append(h('p', { class: 'problem-note', text: t('problems.projectRemoteSources') }));
+    }
+    const error = status === 'error' ? this.capabilities.getProjectTypesError() : this.projectTypeError;
+    if (error) {
+      section.append(h('div', { class: 'problem-status problem-error', role: 'status', text: t('problems.projectError', { message: error }) }));
+      return;
+    }
+    const result = this.projectTypeResult;
+    if (!result) {
+      section.append(h('div', { class: 'problem-status', role: 'status', text: t('problems.projectChecking') }));
+      return;
+    }
+    if (result.skipped.length) {
+      section.append(h('details', { class: 'problem-group problem-skipped' },
+        h('summary', { text: t('problems.projectWarnings', { count: result.skipped.length }) }),
+        h('p', { class: 'problem-note', text: t('problems.projectSources') }),
+        h('pre', { text: result.skipped.join('\n') }),
+      ));
+    }
+    if (!result.byPath.size) {
+      if (!result.skipped.length) section.append(h('div', { class: 'problem-status', role: 'status', text: t('problems.projectClean') }));
+      return;
+    }
+    const activePath = this.tabs.activePath;
+    const paths = new Set(project.files);
+    const groups = [...result.byPath].sort(([a], [b]) => Number(b === activePath) - Number(a === activePath) || a.localeCompare(b));
+    groups.forEach(([path, issues], index) => {
+      const label = path || t('problems.projectLabel');
+      const group = h('details', { class: 'problem-group', open: index === 0 },
+        h('summary', {}, h('span', { text: label }), h('small', { text: String(issues.length) })));
+      const navigate = paths.has(path) ? (line: number, column: number) => void this.goToProjectProblem(path, line, column) : undefined;
+      const populate = () => group.append(this.renderProblemList(path ? basename(path) : label, issues, navigate));
+      if (group.open) populate();
+      else group.addEventListener('toggle', populate, { once: true });
+      section.append(group);
+    });
+  }
+
+  private renderProblemList(
+    label: string, issues: readonly (SyntaxIssue | ProjectTypeDiagnostic)[], navigate?: (line: number, column: number) => void,
+  ): HTMLElement {
+    const list = h('ul', { class: 'problem-list', 'aria-label': label });
+    for (const issue of issues) {
+      const location = issue.line === undefined ? label : `${label}:${issue.line}:${issue.column ?? 1}`;
+      const message = 'code' in issue ? `TS${issue.code} ${issue.message}` : issue.message;
+      const row = navigate
+        ? h('button', { type: 'button', class: 'problem-row', onclick: () => navigate(issue.line ?? 1, issue.column ?? 1) })
+        : h('div', { class: 'problem-row' });
+      row.append(
+        h('span', { class: 'problem-icon', html: icon('warning', 14), 'aria-hidden': 'true' }),
+        h('span', { class: 'problem-location', text: location }),
+        h('span', { class: 'problem-message', text: message }),
+      );
+      list.append(h('li', {}, row));
+    }
+    return list;
+  }
+
+  private async goToProjectProblem(path: string, line: number, column: number): Promise<void> {
+    const project = this.state.project;
+    if (this.diffOpen) this.closeDiff();
+    await this.openFile(path, false);
+    await this.editorLoad;
+    const tab = this.tabs.active;
+    if (this.state.project === project && tab?.path === path && this.editor.isShowing(tab)) this.editor.goToLine(line, column);
+  }
+
+  private goToError(direction: 1 | -1): boolean {
+    const tab = this.tabs.active;
+    return Boolean(tab && !this.diffOpen && this.editor.goToError(tab, direction));
   }
 
   private renderRun(body: HTMLElement): void {
@@ -2868,6 +3230,8 @@ export class App {
       { id: 'console', label: t('command.showConsole'), hint: 'Alt 5', icon: 'code', group: 'commands', run: () => this.openPanel('console') },
       { id: 'terminal', label: t('command.showTerminal'), hint: 'Alt 6', icon: 'terminal', group: 'commands', run: () => this.openPanel('terminal') },
       { id: 'files', label: t('command.showFiles'), hint: 'Alt 1', icon: 'folder', group: 'commands', run: () => this.openPanel('files') },
+      { id: 'next-error', label: t('problems.next'), hint: nextErrorKeys, icon: 'arrow-down', group: 'commands', run: () => { this.goToError(1); } },
+      { id: 'previous-error', label: t('problems.previous'), hint: previousErrorKeys, icon: 'arrow-up', group: 'commands', run: () => { this.goToError(-1); } },
       { id: 'theme-system', label: t('command.themeSystem'), hint: this.themeLabel('system', this.theme.resolved), icon: 'monitor', group: 'commands', run: () => this.setTheme('system') },
       { id: 'theme-light', label: t('command.themeLight'), icon: 'sun', group: 'commands', run: () => this.setTheme('light') },
       { id: 'theme-dark', label: t('command.themeDark'), icon: 'moon', group: 'commands', run: () => this.setTheme('dark') },
@@ -3015,6 +3379,16 @@ export class App {
         event.preventDefault();
         this.closePopover();
       }
+      return;
+    }
+
+    const errorDirection = errorShortcutDirection(event);
+    if (errorDirection) {
+      if (event.defaultPrevented || this.popover || this.palette || this.gitDialog) return;
+      const target = event.target;
+      if (target instanceof Element && target.closest('input, textarea, select, [contenteditable="true"]')
+        && !this.editor.view.contentDOM.contains(target)) return;
+      if (this.goToError(errorDirection)) event.preventDefault();
       return;
     }
 
