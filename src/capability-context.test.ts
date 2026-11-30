@@ -3,7 +3,7 @@ import { sortCapabilities, syntaxLanguageFor } from './capability-context';
 
 const ids = [
   'python', 'php', 'jupyter', 'agent-local', 'agent-remote', 'github',
-  'python-syntax', 'php-syntax', 'javascript-syntax', 'typescript-syntax', 'typescript-project',
+  'python-syntax', 'php-syntax', 'javascript-syntax', 'typescript-syntax', 'typescript-project', 'ruff', 'mago',
 ];
 const capabilities = ids.map((id) => ({ id }));
 
@@ -13,8 +13,8 @@ function order(activePath: string | null, project: Parameters<typeof sortCapabil
 
 describe('capability order', () => {
   it('prioritizes the active PHP template over a Python project', () => {
-    expect(order('templates/page.PHTML', { kind: 'local', files: ['pyproject.toml', 'main.py'] }).slice(0, 4))
-      .toEqual(['php-syntax', 'php', 'python-syntax', 'python']);
+    expect(order('templates/page.PHTML', { kind: 'local', files: ['pyproject.toml', 'main.py'] }).slice(0, 6))
+      .toEqual(['php-syntax', 'mago', 'php', 'python-syntax', 'ruff', 'python']);
     expect(syntaxLanguageFor('templates/page.PHTML')).toBe('php');
   });
 
@@ -53,6 +53,7 @@ describe('capability order', () => {
     expect(order('analysis.ipynb', null).slice(0, 2)).toEqual(['jupyter', 'python']);
     expect(syntaxLanguageFor('analysis.ipynb')).toBeNull();
     expect(syntaxLanguageFor('module.pyi')).toBe('python');
+    expect(order('module.pyi', null).slice(0, 3)).toEqual(['python-syntax', 'ruff', 'python']);
   });
 
   it('ignores dependency paths and uses the source type without language evidence', () => {

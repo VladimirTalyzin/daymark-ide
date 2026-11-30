@@ -374,7 +374,7 @@ export class EditorHost {
         const point = line.text.codePointAt(from - line.from);
         if (point !== undefined) to += point > 0xffff ? 2 : 1;
       }
-      return { from, to, severity: 'error', message: diagnostic.message };
+      return { from, to, severity: diagnostic.severity ?? 'error', message: diagnostic.message };
     });
     const setMarkers = setDiagnosticsEffect.of(markers);
     const effects = enabled ? setMarkers : [diagnosticsCompartment.reconfigure(this.diagnosticsExtension), setMarkers];

@@ -525,21 +525,37 @@ button:disabled { cursor: default; }
 .editor-host.is-loading { opacity: 0.55; }
 .cm-editor { height: 100%; background: transparent; }
 .cm-editor.cm-focused { outline: none !important; }
+.editor-host .cm-editor .cm-lintRange-warning {
+  background-image: none; text-decoration: underline dashed var(--amber); text-underline-offset: 2px;
+}
+.editor-host .cm-editor .cm-lintPoint-warning::after { border-bottom-color: var(--amber); }
+.editor-host .cm-editor .cm-diagnostic-warning { border-left-color: var(--amber); }
 .editor-wrap:not(.has-tab) .editor-host { visibility: hidden; }
 .editor-error-overview { position: absolute; z-index: 4; width: 10px; pointer-events: none; }
+.editor-error-overview.has-mixed-markers { width: 20px; }
 .editor-error-count {
-  position: absolute; top: 6px; right: 13px; display: inline-flex; align-items: center; gap: 4px;
-  height: 23px; padding: 0 6px; border: 1px solid color-mix(in srgb, var(--danger) 35%, var(--border));
-  border-radius: var(--radius); background: var(--surface); color: var(--danger);
+  --count-color: var(--danger);
+  position: absolute; top: 6px; right: 13px; display: inline-flex; align-items: center; gap: 7px;
+  height: 23px; padding: 0 6px; border: 1px solid color-mix(in srgb, var(--count-color) 35%, var(--border));
+  border-radius: var(--radius); background: var(--surface); color: var(--count-color);
   font: 600 11px/1 var(--mono); pointer-events: auto;
 }
-.editor-error-count:hover { background: color-mix(in srgb, var(--danger) 8%, var(--surface)); }
+.editor-error-count[data-severity="warning"] { --count-color: var(--amber); }
+.has-mixed-markers .editor-error-count { right: 23px; }
+.editor-error-count:hover { background: color-mix(in srgb, var(--count-color) 8%, var(--surface)); }
+.editor-diagnostic-tally { display: inline-flex; align-items: center; gap: 3px; }
+.editor-diagnostic-tally.is-warning { color: var(--amber); }
 .editor-error-track { position: absolute; inset: 0; }
 .editor-error-marker {
   position: absolute; inset-inline: 0; display: grid; align-items: center; height: 8px;
   padding: 0; border: 0; background: transparent; pointer-events: auto;
 }
 .editor-error-marker::before { content: ""; height: 3px; border-radius: 1px; background: var(--danger); }
+.editor-error-marker[data-severity="warning"]::before {
+  background: repeating-linear-gradient(to right, var(--amber) 0 3px, transparent 3px 4px);
+}
+.has-mixed-markers .editor-error-marker[data-severity="error"] { inset-inline-start: 50%; }
+.has-mixed-markers .editor-error-marker[data-severity="warning"] { inset-inline-end: 50%; }
 .editor-error-marker:hover::before { height: 5px; }
 .welcome {
   position: absolute; inset: 0; display: grid; place-items: center; overflow: auto;
@@ -786,6 +802,7 @@ button:disabled { cursor: default; }
 .problem-row { display: flex; align-items: flex-start; gap: 8px; width: 100%; padding: 6px; border: 0; border-radius: 4px; background: transparent; color: var(--text); text-align: left; }
 button.problem-row:hover { background: var(--surface-2); }
 .problem-icon { display: grid; place-items: center; color: var(--danger); }
+.problem-row.is-warning .problem-icon { color: var(--amber); }
 .problem-location { flex: 0 0 auto; max-width: 45%; overflow-wrap: anywhere; color: var(--text-3); font: 10px/1.4 var(--mono); }
 .problem-message { min-width: 0; overflow-wrap: anywhere; font-size: 11px; }
 .project-problems { padding: 8px 10px; }

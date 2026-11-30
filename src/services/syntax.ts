@@ -7,6 +7,8 @@ export interface SyntaxIssue {
   endLine?: number;
   endColumn?: number;
   message: string;
+  severity?: 'error' | 'warning';
+  rule?: string;
 }
 
 export interface SyntaxRequest {
@@ -25,8 +27,13 @@ interface PendingCheck {
   reject: (error: Error) => void;
 }
 
-export class SyntaxChecker {
-  private readonly worker: Worker;
+export function createSyntaxWorker(language: SyntaxLanguage): Worker {
+  return language === 'php'
+    ? new Worker(new URL('./syntax-php.worker.ts', import.meta.url), { type: 'module' })
+    : new Worker(new URL('./syntax-python.worker.ts', import.meta.url), { type: 'module' });
+}
+
+export class FileChecker {
   private readonly startup: Promise<void>;
   private readonly pending = new Map<number, PendingCheck>();
   private nextRequest = 0;
@@ -34,10 +41,7 @@ export class SyntaxChecker {
   private rejectStartup!: (error: Error) => void;
   private readonly startupTimeout: ReturnType<typeof setTimeout>;
 
-  constructor(language: SyntaxLanguage) {
-    this.worker = language === 'php'
-      ? new Worker(new URL('./syntax-php.worker.ts', import.meta.url), { type: 'module' })
-      : new Worker(new URL('./syntax-python.worker.ts', import.meta.url), { type: 'module' });
+  constructor(private readonly worker: Worker) {
     this.startup = new Promise((resolve, reject) => {
       this.rejectStartup = reject;
       this.worker.onmessage = ({ data }: MessageEvent<SyntaxResponse>) => {
@@ -60,8 +64,9 @@ export class SyntaxChecker {
         }
       };
     });
-    this.worker.onerror = (event) => this.stop(new Error(event.message || 'Syntax checker worker failed'));
-    this.startupTimeout = setTimeout(() => this.stop(new Error('Syntax checker loading timed out')), 60_000);
+    this.worker.onerror = (event) => this.stop(new Error(event.message || 'Checker worker failed'));
+    this.worker.onmessageerror = () => this.stop(new Error('Checker worker returned an invalid message'));
+    this.startupTimeout = setTimeout(() => this.stop(new Error('Checker loading timed out')), 60_000);
   }
 
   ready(): Promise<void> {
@@ -79,7 +84,7 @@ export class SyntaxChecker {
   }
 
   dispose(): void {
-    this.stop(new Error('Syntax checker stopped'));
+    this.stop(new Error('Checker stopped'));
   }
 
   private stop(error: Error): void {

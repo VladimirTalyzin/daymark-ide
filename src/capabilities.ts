@@ -2,12 +2,14 @@ import type { Capability, CapabilityStatus } from './types';
 import { t, type MessageKey } from './i18n';
 import type { FileSyntaxLanguage } from './capability-context';
 import { PythonRunner } from './services/python';
-import type { SyntaxChecker, SyntaxIssue, SyntaxLanguage as WorkerLanguage } from './services/syntax';
+import type { FileChecker, SyntaxIssue, SyntaxLanguage as WorkerLanguage } from './services/syntax';
 import type { ProjectTypeChecker, ProjectTypeDiagnostic } from './services/project-typescript';
 
 const AUTOLOAD_KEY = 'daymark.capabilities.autoload';
 export const PROJECT_TYPES_CAPABILITY = 'typescript-project';
 type SyntaxCapabilityId = `${FileSyntaxLanguage}-syntax`;
+type AnalysisCapabilityId = 'mago' | 'ruff';
+type FileCheckCapabilityId = `${WorkerLanguage}-syntax` | AnalysisCapabilityId;
 
 const SYNTAX_LANGUAGES: Record<SyntaxCapabilityId, FileSyntaxLanguage> = {
   'php-syntax': 'php',
@@ -16,7 +18,7 @@ const SYNTAX_LANGUAGES: Record<SyntaxCapabilityId, FileSyntaxLanguage> = {
   'typescript-syntax': 'typescript',
 };
 
-export function syntaxCapabilityId(language: FileSyntaxLanguage): SyntaxCapabilityId {
+export function syntaxCapabilityId<Language extends FileSyntaxLanguage>(language: Language): `${Language}-syntax` {
   return `${language}-syntax`;
 }
 
@@ -26,6 +28,18 @@ export function isSyntaxCapability(id: string): id is SyntaxCapabilityId {
 
 export function syntaxLanguageFromCapability(id: SyntaxCapabilityId): FileSyntaxLanguage {
   return SYNTAX_LANGUAGES[id];
+}
+
+export function analysisCapabilityId(language: WorkerLanguage): AnalysisCapabilityId {
+  return language === 'php' ? 'mago' : 'ruff';
+}
+
+export function isAnalysisCapability(id: string): id is AnalysisCapabilityId {
+  return id === 'mago' || id === 'ruff';
+}
+
+export function analysisLanguageFromCapability(id: AnalysisCapabilityId): WorkerLanguage {
+  return id === 'mago' ? 'php' : 'python';
 }
 
 export interface CapabilityCallbacks {
@@ -65,6 +79,14 @@ const BASE: CapabilityBase[] = [
   {
     id: 'python-syntax', nameKey: 'cap.name.pythonSyntax', descKey: 'cap.desc.pythonSyntax',
     kind: 'checker', sizeKey: 'cap.size.python', icon: 'python', supportsAutoload: true,
+  },
+  {
+    id: 'mago', nameKey: 'cap.name.mago', descKey: 'cap.desc.mago',
+    kind: 'checker', sizeKey: 'cap.size.mago', icon: 'php', supportsAutoload: true,
+  },
+  {
+    id: 'ruff', nameKey: 'cap.name.ruff', descKey: 'cap.desc.ruff',
+    kind: 'checker', sizeKey: 'cap.size.ruff', icon: 'python', supportsAutoload: true,
   },
   {
     id: 'python',
@@ -125,9 +147,9 @@ export class CapabilityManager {
   private statuses = new Map<string, CapabilityStatus>();
   private progress = new Map<string, number>();
   private readonly autoload = this.readAutoload();
-  private readonly syntaxWorkers = new Map<WorkerLanguage, SyntaxChecker>();
-  private readonly syntaxLoads = new Map<WorkerLanguage, symbol>();
-  private readonly syntaxErrors = new Map<SyntaxCapabilityId, string>();
+  private readonly fileCheckers = new Map<FileCheckCapabilityId, FileChecker>();
+  private readonly fileCheckLoads = new Map<FileCheckCapabilityId, symbol>();
+  private readonly fileCheckErrors = new Map<string, string>();
   private projectTypes: ProjectTypeChecker | null = null;
   private projectTypesLoad: symbol | undefined;
   private projectTypesError = '';
@@ -189,6 +211,7 @@ export class CapabilityManager {
       if (id === 'python') void this.enablePython(false);
       else if (id === PROJECT_TYPES_CAPABILITY) void this.enableProjectTypes();
       else if (isSyntaxCapability(id)) void this.enableSyntax(syntaxLanguageFromCapability(id));
+      else if (isAnalysisCapability(id)) void this.enableAnalysis(analysisLanguageFromCapability(id));
     }
   }
 
@@ -211,8 +234,9 @@ export class CapabilityManager {
     if (id === PROJECT_TYPES_CAPABILITY && status === 'error') {
       return t('cap.detail.typescriptProjectError', { message: this.projectTypesError });
     }
-    if (isSyntaxCapability(id) && status === 'error') {
-      return t('cap.detail.syntaxError', { message: this.syntaxErrors.get(id) ?? '' });
+    const checkerError = this.fileCheckErrors.get(id);
+    if (status === 'error' && checkerError !== undefined) {
+      return t('cap.detail.syntaxError', { message: checkerError });
     }
     return undefined;
   }
@@ -274,50 +298,82 @@ export class CapabilityManager {
       this.set(id, 'ready');
       return;
     }
+    await this.enableFileChecker(syntaxCapabilityId(language));
+  }
 
-    const token = Symbol();
-    this.syntaxLoads.set(language, token);
-    this.syntaxErrors.delete(id);
-    this.set(id, 'starting', 0.2);
-    try {
-      const { SyntaxChecker } = await import('./services/syntax');
-      if (this.syntaxLoads.get(language) !== token) return;
-      const checker = new SyntaxChecker(language);
-      this.syntaxWorkers.set(language, checker);
-      await checker.ready();
-      if (this.syntaxLoads.get(language) === token) this.set(id, 'ready', 1);
-    } catch (error) {
-      if (this.syntaxLoads.get(language) === token) this.failSyntax(language, error);
-    } finally {
-      if (this.syntaxLoads.get(language) === token) this.syntaxLoads.delete(language);
-    }
+  enableAnalysis(language: WorkerLanguage): Promise<void> {
+    return this.enableFileChecker(analysisCapabilityId(language));
   }
 
   disableSyntax(language: FileSyntaxLanguage): void {
-    if (language === 'php' || language === 'python') this.stopSyntaxWorker(language);
-    this.set(syntaxCapabilityId(language), 'idle', 0);
+    if (language === 'php' || language === 'python') this.disableFileChecker(syntaxCapabilityId(language));
+    else this.set(syntaxCapabilityId(language), 'idle', 0);
   }
 
-  private stopSyntaxWorker(language: WorkerLanguage): void {
-    this.syntaxLoads.delete(language);
-    this.syntaxWorkers.get(language)?.dispose();
-    this.syntaxWorkers.delete(language);
+  disableAnalysis(language: WorkerLanguage): void {
+    this.disableFileChecker(analysisCapabilityId(language));
   }
 
-  private failSyntax(language: WorkerLanguage, error: unknown): void {
-    this.stopSyntaxWorker(language);
-    const id = syntaxCapabilityId(language);
-    this.syntaxErrors.set(id, error instanceof Error ? error.message : String(error));
+  getAnalysisError(language: WorkerLanguage): string {
+    return this.fileCheckErrors.get(analysisCapabilityId(language)) ?? '';
+  }
+
+  private async enableFileChecker(id: FileCheckCapabilityId): Promise<void> {
+    const status = this.getStatus(id);
+    if (status === 'ready' || status === 'starting') return;
+    const token = Symbol();
+    this.fileCheckLoads.set(id, token);
+    this.fileCheckErrors.delete(id);
+    this.set(id, 'starting', 0.2);
+    try {
+      const { FileChecker, createSyntaxWorker } = await import('./services/syntax');
+      const createWorker = id === 'ruff' ? (await import('./services/ruff')).createRuffWorker
+        : id === 'mago' ? (await import('./services/mago')).createMagoWorker
+        : () => createSyntaxWorker(id === 'php-syntax' ? 'php' : 'python');
+      if (this.fileCheckLoads.get(id) !== token) return;
+      const checker = new FileChecker(createWorker());
+      this.fileCheckers.set(id, checker);
+      await checker.ready();
+      if (this.fileCheckLoads.get(id) === token) this.set(id, 'ready', 1);
+    } catch (error) {
+      if (this.fileCheckLoads.get(id) === token) this.failFileChecker(id, error);
+    } finally {
+      if (this.fileCheckLoads.get(id) === token) this.fileCheckLoads.delete(id);
+    }
+  }
+
+  private disableFileChecker(id: FileCheckCapabilityId): void {
+    this.stopFileChecker(id);
+    this.set(id, 'idle', 0);
+  }
+
+  private stopFileChecker(id: FileCheckCapabilityId): void {
+    this.fileCheckLoads.delete(id);
+    this.fileCheckers.get(id)?.dispose();
+    this.fileCheckers.delete(id);
+  }
+
+  private failFileChecker(id: FileCheckCapabilityId, error: unknown): void {
+    this.stopFileChecker(id);
+    this.fileCheckErrors.set(id, error instanceof Error ? error.message : String(error));
     this.set(id, 'error', 0);
   }
 
-  async checkSyntax(language: WorkerLanguage, source: string): Promise<SyntaxIssue[]> {
-    const checker = this.syntaxWorkers.get(language);
+  checkSyntax(language: WorkerLanguage, source: string): Promise<SyntaxIssue[]> {
+    return this.checkFile(syntaxCapabilityId(language), source);
+  }
+
+  checkAnalysis(language: WorkerLanguage, source: string): Promise<SyntaxIssue[]> {
+    return this.checkFile(analysisCapabilityId(language), source);
+  }
+
+  private async checkFile(id: FileCheckCapabilityId, source: string): Promise<SyntaxIssue[]> {
+    const checker = this.fileCheckers.get(id);
     if (!checker) return [];
     try {
       return await checker.check(source);
     } catch (error) {
-      if (this.syntaxWorkers.get(language) === checker) this.failSyntax(language, error);
+      if (this.fileCheckers.get(id) === checker) this.failFileChecker(id, error);
       throw error;
     }
   }

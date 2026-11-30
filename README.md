@@ -73,7 +73,7 @@ The browser core opens as a PWA, edits local folders and GitHub repositories, fo
 - **Editor.** Syntax highlighting for JS/TS, HTML, CSS, Python, PHP, JSON, Markdown, YAML; CodeMirror search and completion; `Ctrl/Cmd+S`; autosave for demo, local and GitHub working copies. Pending edits are saved before switching projects or applying an app update. If a write fails, Daymark can keep a recoverable browser draft.
 - **Prettier.** `Ctrl/Cmd+Shift+F` for JS/TS, HTML, CSS, JSON, Markdown, YAML. Plugins load lazily in a separate chunk.
 - **GitHub read/write.** Tree through the Git Trees API, files through Blobs, editable GitHub working copies, commit and push through the Git Data API.
-- **Capability Center** (`Alt+4`). Cards follow the active file, then project markers such as `composer.json`, `pyproject.toml` and `tsconfig.json`. Enable diagnostics, browser Python or the local agent when needed.
+- **Capability Center** (`Alt+4`). Cards follow the active file, then project markers such as `composer.json`, `pyproject.toml` and `tsconfig.json`. Enable syntax checks, Ruff or Mago browser analysis, browser Python or the local agent when needed.
 
 ![Capability Center](docs/screenshot-capabilities.png)
 
@@ -118,6 +118,10 @@ Run `node website/build.mjs` to generate the project website in `website/dist`, 
 Open **Capabilities** (`Alt+4`) and enable the syntax checker for your language. Daymark checks the active file as you edit and underlines syntax errors in the editor. Click the error count in the editor’s upper-right corner to open **Problems** (`Alt+7`). Select a result there or click a red marker on the editor scrollbar to jump to the error. The source stays in the browser. JavaScript, JSX, TypeScript and TSX use the editor’s grammar. PHP loads a separate PHP parser, and Python loads CPython through Pyodide to compile the file for syntax diagnostics.
 
 An enabled tool lasts for the current session. Select **Load on startup** on a card to restore that tool after the editor opens. The local agent can reconnect in the same browser tab after reload if you opt in and the same local folder and agent are still available. Browser Python runs on demand in a separate worker from its syntax checker.
+
+Enable **Ruff WASM (Python)** or **Mago WASM (PHP)** in **Capabilities** (`Alt+4`) to analyze the current file, including unsaved edits. The analyzers run in separate browser workers and look for unused code, likely bugs and selected style issues. **Problems** (`Alt+7`) shows their rule codes and locations. Yellow scrollbar markers open warnings, and red markers open errors. The local agent still offers project-wide Ruff and PHPStan checks with the project's configuration.
+
+В «Возможностях» (`Alt+4`) можно включить **Ruff WASM (Python)** и **Mago WASM (PHP)**. Они проверяют открытую вкладку с несохранёнными правками прямо в браузере. В «Проблемах» (`Alt+7`) видны коды правил и места в файле. Жёлтые метки у полосы прокрутки ведут к предупреждениям, красные — к ошибкам.
 
 **TypeScript types (tsc)** is off by default and supports **Load on startup**. The checker loads the TypeScript 6.0.3 compiler and its standard type definitions in a worker. It follows `tsconfig.json` and project references, uses compiler defaults when no configuration is present and runs in `noEmit` mode. **Problems** groups project diagnostics by file. `F2` and `Shift+F2` move between errors in the current file.
 
@@ -184,13 +188,14 @@ Daymark Core (static PWA)
         │
   CapabilityManager
     ├─ Syntax checks: editor grammars, PHP parser worker, CPython compile worker
+    ├─ Active-file analysis: Ruff and Mago WASM workers
     ├─ TypeScript project check: compiler worker
     ├─ Browser runtimes: Pyodide worker, PHP and Jupyter planned
     ├─ Local agent: optional Node.js process for project search and tools
     └─ Integration: GitHub REST
 ```
 
-- The core renders before starting any tools selected for autoload. Pyodide, the PHP parser, the TypeScript compiler and Prettier load separately. Git objects are created only on Commit/Push.
+- The core renders before starting any tools selected for autoload. Pyodide, the PHP parser, Ruff, Mago, the TypeScript compiler and Prettier load separately. Git objects are created only on Commit/Push.
 - The `⚡` button in the right rail opens the Capability Center; cards show status, size, progress and actions.
 - Pyodide loads from `pyodide/v314.0.8` into dedicated workers for syntax checking and console execution.
 - The service worker caches only the public shell and static assets; GitHub API and private data are never cached.

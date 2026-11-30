@@ -3,11 +3,14 @@ import { icon, brandMark } from './icons';
 import { ProjectManager, buildTree, projectInitial, recentSubtitle, type RecentProject } from './projects';
 import { TabManager } from './tabs';
 import { EditorHost } from './editor';
-import { CapabilityManager, isSyntaxCapability, PROJECT_TYPES_CAPABILITY, syntaxCapabilityId, syntaxLanguageFromCapability } from './capabilities';
+import {
+  analysisCapabilityId, analysisLanguageFromCapability, CapabilityManager, isAnalysisCapability,
+  isSyntaxCapability, PROJECT_TYPES_CAPABILITY, syntaxCapabilityId, syntaxLanguageFromCapability,
+} from './capabilities';
 import { sortCapabilities, syntaxLanguageFor, type FileSyntaxLanguage } from './capability-context';
 import { isTypeScriptInput } from './services/project-typescript-paths';
 import type { ProjectTypeDiagnostic } from './services/project-typescript';
-import type { SyntaxIssue } from './services/syntax';
+import type { SyntaxIssue, SyntaxLanguage } from './services/syntax';
 import { PwaController } from './services/pwa';
 import { WorkspaceDrafts } from './services/workspace-drafts';
 import type { AgentDiagnostic, AgentTool, AgentWorkspace, LocalAgentClient } from './services/agent';
@@ -125,6 +128,11 @@ function errorShortcutDirection(event: KeyboardEvent): 1 | -1 | undefined {
   }
 }
 
+function analysisLanguageFor(path: string | null): SyntaxLanguage | null {
+  const language = syntaxLanguageFor(path);
+  return language === 'php' || language === 'python' ? language : null;
+}
+
 export class App {
   readonly state: AppState;
   readonly projects: ProjectManager;
@@ -148,6 +156,10 @@ export class App {
   private syntaxTimer: number | undefined;
   private syntaxRevision = 0;
   private syntaxResult: { tab: Tab; issues: SyntaxIssue[] } | null = null;
+  private analysisTimer: number | undefined;
+  private analysisRevision = 0;
+  private analysisResult: { tab: Tab; issues: SyntaxIssue[] } | null = null;
+  private readonly analysisJobs = new Map<SyntaxLanguage, Promise<SyntaxIssue[]>>();
   private editorLoad: Promise<void> | null = null;
   private projectTypeInput: typeof import('./services/project-typescript-input') | undefined;
   private projectTypeTimer: number | undefined;
@@ -1216,6 +1228,7 @@ export class App {
       }
       this.scheduleOutline();
       this.scheduleSyntaxCheck();
+      this.scheduleAnalysis();
       this.applyEditorDiagnostics();
     });
   }
@@ -1383,6 +1396,10 @@ export class App {
     const language = syntaxLanguageFor(tab.path);
     if (tab === this.tabs.active && language && this.capabilities.getStatus(syntaxCapabilityId(language)) === 'ready') {
       this.scheduleSyntaxCheck(350);
+    }
+    if (tab === this.tabs.active && (language === 'php' || language === 'python')
+      && this.capabilities.getStatus(analysisCapabilityId(language)) === 'ready') {
+      this.scheduleAnalysis(350);
     }
     if (this.capabilities.getStatus(PROJECT_TYPES_CAPABILITY) === 'ready' && isTypeScriptInput(tab.path)) {
       this.scheduleProjectTypeCheck(700);
@@ -3118,13 +3135,24 @@ export class App {
           class: 'btn btn-ghost small', dataset: { capControl: 'problems' }, onclick: () => this.openPanel('problems'),
         }, t('rail.problems')));
       }
-    } else if (isSyntaxCapability(cap.id)) {
-      const language = syntaxLanguageFromCapability(cap.id);
+    } else if (isSyntaxCapability(cap.id) || isAnalysisCapability(cap.id)) {
+      const id = cap.id;
       const active = cap.status === 'ready' || cap.status === 'starting';
+      const toggle = () => {
+        if (isAnalysisCapability(id)) {
+          const language = analysisLanguageFromCapability(id);
+          if (active) this.capabilities.disableAnalysis(language);
+          else void this.capabilities.enableAnalysis(language);
+        } else {
+          const language = syntaxLanguageFromCapability(id);
+          if (active) this.capabilities.disableSyntax(language);
+          else void this.capabilities.enableSyntax(language);
+        }
+      };
       actions.append(h('button', {
         class: `btn ${active ? 'btn-ghost' : 'btn-primary'} small`,
         dataset: { capControl: 'toggle' },
-        onclick: () => active ? this.capabilities.disableSyntax(language) : void this.capabilities.enableSyntax(language),
+        onclick: toggle,
       }, icon(active ? 'close' : cap.kind === 'light' ? 'check' : 'download', 13),
       active ? t('common.disable') : t(cap.status === 'error' ? 'cap.button.retry' : 'cap.button.enable')));
       if (cap.status === 'ready') {
@@ -3348,6 +3376,13 @@ export class App {
     }
     const tab = this.tabs.active;
     const language = syntaxLanguageFor(tab?.path ?? null);
+    if (isAnalysisCapability(id)) {
+      if (language === analysisLanguageFromCapability(id)) {
+        this.scheduleAnalysis();
+        this.applyEditorDiagnostics();
+      }
+      return;
+    }
     if (!tab || !language || id !== syntaxCapabilityId(language)) return;
     this.scheduleSyntaxCheck();
     this.applyEditorDiagnostics();
@@ -3550,6 +3585,7 @@ export class App {
     if (this.state.rightPanel === 'capabilities') this.renderCapabilities();
     if (this.state.bottomPanel === 'run') this.renderRun(this.els.bottomBody);
     this.scheduleSyntaxCheck();
+    this.scheduleAnalysis();
     this.applyEditorDiagnostics();
   }
 
@@ -3582,6 +3618,41 @@ export class App {
       if (this.state.bottomPanel === 'problems') this.renderProblems(this.els.bottomBody, this.els.bottomActions);
     } catch {
       // A stopped or failed worker updates its capability status and invalidates this revision.
+    }
+  }
+
+  private scheduleAnalysis(delay = 0): void {
+    window.clearTimeout(this.analysisTimer);
+    const revision = ++this.analysisRevision;
+    const hadResult = this.analysisResult !== null;
+    this.analysisResult = null;
+    const tab = this.tabs.active;
+    const language = analysisLanguageFor(tab?.path ?? null);
+    if (!hadResult && !language) return;
+    if (hadResult && delay > 0) this.applyEditorDiagnostics();
+    if (this.state.bottomPanel === 'problems' && (hadResult || delay === 0)) {
+      this.renderProblems(this.els.bottomBody, this.els.bottomActions);
+    }
+    if (!tab || !language || this.diffOpen || !this.editor.isShowing(tab)
+      || this.capabilities.getStatus(analysisCapabilityId(language)) !== 'ready') return;
+    this.analysisTimer = window.setTimeout(() => void this.checkAnalysis(tab, language, revision), delay);
+  }
+
+  private async checkAnalysis(tab: Tab, language: SyntaxLanguage, revision: number): Promise<void> {
+    await this.analysisJobs.get(language)?.catch(() => undefined);
+    if (revision !== this.analysisRevision || this.tabs.active !== tab || !this.editor.isShowing(tab)) return;
+    const job = this.capabilities.checkAnalysis(language, this.editor.getValue());
+    this.analysisJobs.set(language, job);
+    try {
+      const issues = await job;
+      if (revision !== this.analysisRevision || this.tabs.active !== tab) return;
+      this.analysisResult = { tab, issues };
+      this.applyEditorDiagnostics();
+      if (this.state.bottomPanel === 'problems') this.renderProblems(this.els.bottomBody, this.els.bottomActions);
+    } catch {
+      // The capability reports worker failures and invalidates the current revision.
+    } finally {
+      if (this.analysisJobs.get(language) === job) this.analysisJobs.delete(language);
     }
   }
 
@@ -3659,6 +3730,7 @@ export class App {
     const tab = this.tabs.active;
     if (!tab || this.diffOpen || !this.editor.isShowing(tab)) return;
     const issues = [...this.currentSyntaxIssues(tab)];
+    if (this.analysisResult?.tab === tab) issues.push(...this.analysisResult.issues);
     for (const issue of this.projectTypeResult?.byPath.get(tab.path) ?? []) {
       if (issue.line !== undefined && issue.column !== undefined) {
         issues.push({ ...issue, line: issue.line, column: issue.column, message: `TS${issue.code} ${issue.message}` });
@@ -3676,6 +3748,7 @@ export class App {
     const tab = this.tabs.active;
     const project = this.state.project;
     const agentIssues = this.renderAgentProblems(body);
+    const hasAnalysis = tab && !this.diffOpen && this.renderBrowserAnalysisProblems(tab, body);
     const typeStatus = this.capabilities.getStatus(PROJECT_TYPES_CAPABILITY);
     if (project && typeStatus !== 'idle') {
       const syntaxIssues = tab && !this.diffOpen ? this.currentSyntaxIssues(tab) : [];
@@ -3692,7 +3765,7 @@ export class App {
     }
     const status = this.capabilities.getStatus(syntaxCapabilityId(language));
     if (status !== 'ready') {
-      if (agentIssues) return;
+      if (agentIssues || hasAnalysis) return;
       const key = status === 'error' ? 'problems.failed' : status === 'starting' ? 'problems.loading' : 'problems.disabled';
       body.append(this.emptyState('zap', t(key), t('problems.capabilitiesText')));
       actions.append(h('button', {
@@ -3708,10 +3781,34 @@ export class App {
     }
     const { issues } = this.syntaxResult;
     if (!issues.length) {
-      if (!agentIssues) body.append(this.emptyState('check', t('problems.emptyTitle'), t('problems.emptyText', { file: tab.name })));
+      if (!agentIssues && !hasAnalysis) body.append(this.emptyState('check', t('problems.emptyTitle'), t('problems.emptyText', { file: tab.name })));
       return;
     }
     body.append(this.renderProblemList(tab.name, issues, (line, column) => this.editor.goToLine(line, column)));
+  }
+
+  private renderBrowserAnalysisProblems(tab: Tab, body: HTMLElement): boolean {
+    const language = analysisLanguageFor(tab.path);
+    if (!language) return false;
+    const status = this.capabilities.getStatus(analysisCapabilityId(language));
+    if (status === 'idle') return false;
+    const name = t(language === 'php' ? 'cap.name.mago' : 'cap.name.ruff');
+    const section = h('section', { class: 'project-problems', 'aria-label': name },
+      h('div', { class: 'problem-section-title', text: name }));
+    body.append(section);
+    const issues = this.analysisResult?.tab === tab ? this.analysisResult.issues : null;
+    if (issues?.length) {
+      section.append(this.renderProblemList(tab.name, issues, (line, column) => this.editor.goToLine(line, column)));
+      return true;
+    }
+    const text = status === 'error'
+      ? t('cap.detail.syntaxError', { message: this.capabilities.getAnalysisError(language) })
+      : status === 'starting' ? t('problems.analysisLoading')
+      : issues ? t('problems.analysisClean')
+      : this.editor.isShowing(tab) ? t('problems.analysisChecking')
+      : this.editor.isLoading(tab) ? t('problems.waitingForFile') : t('problems.fileUnavailable');
+    section.append(h('div', { class: status === 'error' ? 'problem-status problem-error' : 'problem-status', role: 'status', text }));
+    return true;
   }
 
   private renderAgentProblems(body: HTMLElement): boolean {
@@ -3794,12 +3891,17 @@ export class App {
     const list = h('ul', { class: 'problem-list', 'aria-label': label });
     for (const issue of issues) {
       const location = issue.line === undefined ? label : `${label}:${issue.line}:${issue.column ?? 1}`;
-      const message = 'code' in issue ? `TS${issue.code} ${issue.message}` : issue.message;
+      const rule = 'code' in issue ? `TS${issue.code}` : issue.rule;
+      const message = rule ? `${rule} ${issue.message}` : issue.message;
+      const warning = 'severity' in issue && issue.severity === 'warning';
+      const className = warning ? 'problem-row is-warning' : 'problem-row';
+      const severity = t(warning ? 'problems.severityWarning' : 'problems.severityError');
+      const accessibleLabel = `${severity}. ${location}. ${message}`;
       const row = navigate
-        ? h('button', { type: 'button', class: 'problem-row', onclick: () => navigate(issue.line ?? 1, issue.column ?? 1) })
-        : h('div', { class: 'problem-row' });
+        ? h('button', { type: 'button', class: className, 'aria-label': accessibleLabel, onclick: () => navigate(issue.line ?? 1, issue.column ?? 1) })
+        : h('div', { class: className });
       row.append(
-        h('span', { class: 'problem-icon', html: icon('warning', 14), 'aria-hidden': 'true' }),
+        h('span', { class: 'problem-icon', html: icon('warning', 14), title: severity, 'aria-hidden': 'true' }),
         h('span', { class: 'problem-location', text: location }),
         h('span', { class: 'problem-message', text: message }),
       );

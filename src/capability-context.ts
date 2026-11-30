@@ -18,8 +18,8 @@ const TYPESCRIPT_CONFIG = /^tsconfig(?:\.[^.]+)*\.json$/;
 const GENERATED_OR_DEPENDENCY_PATH = /(?:^|\/)(?:\.git|node_modules|vendor|\.venv|venv|__pycache__|\.tox|\.nox|\.ipynb_checkpoints|dist|build|coverage|\.next|\.nuxt)\//i;
 
 const LANGUAGE_CAPABILITIES: Record<ContextLanguage, readonly string[]> = {
-  php: ['php-syntax', 'php'],
-  python: ['python-syntax', 'python', 'jupyter'],
+  php: ['php-syntax', 'mago', 'php'],
+  python: ['python-syntax', 'ruff', 'python', 'jupyter'],
   javascript: ['javascript-syntax'],
   typescript: ['typescript-syntax', 'typescript-project'],
   jupyter: ['jupyter', 'python', 'python-syntax'],
