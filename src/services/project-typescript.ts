@@ -1,4 +1,6 @@
-export interface ProjectTypeDiagnostic {
+import type { DiagnosticMetadata } from './syntax';
+
+export interface ProjectTypeDiagnostic extends DiagnosticMetadata {
   path?: string;
   line?: number;
   column?: number;

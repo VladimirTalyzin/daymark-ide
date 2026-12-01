@@ -6,6 +6,7 @@ describe('browser TypeScript compiler', { timeout: 20_000 }, () => {
     const diagnostics = checkTypeScriptProject([
       ['src/types.ts', 'const title: number = document.title;'],
       ['src/syntax.ts', 'const value = ;'],
+      ['src/unconfigured.js', '"label".toUppercase();'],
       ['node_modules/unrelated/index.ts', 'const ignored: number = "bad";'],
     ]);
 
@@ -65,8 +66,10 @@ describe('browser TypeScript compiler', { timeout: 20_000 }, () => {
   it('checks with noEmit even when the config enables output or TypeScript extension imports', () => {
     const diagnostics = checkTypeScriptProject([
       ['tsconfig.json', '{"compilerOptions":{"allowImportingTsExtensions":true,"noEmit":false},"files":["main.ts"]}'],
+      ['jsconfig.json', '{"compilerOptions":{"checkJs":true},"files":["ignored.js"]}'],
       ['main.ts', 'import { value } from "./value.ts";\nconst wrong: number = value;'],
       ['value.ts', 'export const value = "text";'],
+      ['ignored.js', '"label".toUppercase();'],
     ]);
 
     expect(diagnostics).toEqual([
@@ -81,13 +84,46 @@ describe('browser TypeScript compiler', { timeout: 20_000 }, () => {
       ['tool/excluded.ts', 'const ignored: number = "bad";'],
       ['other/tsconfig.json', '{"compilerOptions":{"target":"onmars"},"include":["index.ts"]}'],
       ['other/index.ts', 'export const value = true;'],
+      ['scripts/jsconfig.json', '{"compilerOptions":{"checkJs":true},"files":["run.js"]}'],
+      ['scripts/run.js', '"label".toUppercase();'],
     ]);
 
     expect(diagnostics).toEqual(expect.arrayContaining([
       expect.objectContaining({ path: 'tool/run.ts', code: 7006 }),
       expect.objectContaining({ path: 'other/tsconfig.json', code: 6046 }),
+      expect.objectContaining({ path: 'scripts/run.js', code: 2551 }),
     ]));
-    expect(diagnostics).toHaveLength(2);
+    expect(diagnostics).toHaveLength(3);
+  });
+
+  it('returns same-file code fixes and related diagnostic context', () => {
+    const source = 'const label = "😀"; label.toUppercase();';
+    const diagnostics = checkTypeScriptProject([
+      ['src/main.ts', source],
+      ['src/related.ts', 'const user: { name: string } = {};'],
+    ]);
+    const misspelling = diagnostics.find((issue) => issue.path === 'src/main.ts' && issue.code === 2551);
+    const start = source.indexOf('toUppercase');
+    expect(misspelling).toMatchObject({
+      source: 'TypeScript',
+      fixes: expect.arrayContaining([expect.objectContaining({ edits: [{ from: start, to: start + 'toUppercase'.length, insert: 'toUpperCase' }] })]),
+    });
+    expect(diagnostics.find((issue) => issue.code === 2741)?.details).toEqual([
+      "src/related.ts:1:15 'name' is declared here.",
+    ]);
+  });
+
+  it('offers fixes for checked JavaScript without editing another file', () => {
+    const source = 'import { Item } from "./item.js";\nnew Item().missing();\n"label".toUppercase();';
+    const diagnostics = checkTypeScriptProject([
+      ['jsconfig.json', '{"compilerOptions":{"checkJs":true},"include":["src"]}'],
+      ['src/main.js', source],
+      ['src/item.js', 'export class Item {}'],
+    ]);
+    const missingMember = diagnostics.find((issue) => issue.path === 'src/main.js' && issue.code === 2339);
+    expect(missingMember).toBeDefined();
+    expect(missingMember?.fixes).toBeUndefined();
+    expect(diagnostics.find((issue) => issue.path === 'src/main.js' && issue.code === 2551)?.fixes?.length).toBeGreaterThan(0);
   });
 });
 

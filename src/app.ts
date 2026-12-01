@@ -57,8 +57,11 @@ interface MenuAction {
 
 interface ProjectTypeResult {
   byPath: Map<string, ProjectTypeDiagnostic[]>;
+  fixSources: Map<string, string>;
   skipped: string[];
 }
+
+type ProblemTarget = Pick<SyntaxIssue, 'message' | 'rule'>;
 
 interface AgentConnection {
   client: LocalAgentClient;
@@ -3940,7 +3943,6 @@ export class App {
     const tab = this.tabs.active;
     const language = analysisLanguageFor(tab?.path ?? null);
     if (!hadResult && !language) return;
-    if (hadResult && delay > 0) this.applyEditorDiagnostics();
     if (this.state.bottomPanel === 'problems' && (hadResult || delay === 0)) {
       this.renderProblems(this.els.bottomBody, this.els.bottomActions);
     }
@@ -3952,11 +3954,13 @@ export class App {
   private async checkAnalysis(tab: Tab, language: SyntaxLanguage, revision: number): Promise<void> {
     await this.analysisJobs.get(language)?.catch(() => undefined);
     if (revision !== this.analysisRevision || this.tabs.active !== tab || !this.editor.isShowing(tab)) return;
-    const job = this.capabilities.checkAnalysis(language, this.editor.getValue());
+    const { doc } = this.editor.view.state;
+    const job = this.capabilities.checkAnalysis(language, doc.toString(), tab.path);
     this.analysisJobs.set(language, job);
     try {
       const issues = await job;
-      if (revision !== this.analysisRevision || this.tabs.active !== tab) return;
+      if (revision !== this.analysisRevision || this.tabs.active !== tab || !this.editor.isShowing(tab)
+        || this.editor.view.state.doc !== doc) return;
       this.analysisResult = { tab, issues };
       this.applyEditorDiagnostics();
       if (this.state.bottomPanel === 'problems') this.renderProblems(this.els.bottomBody, this.els.bottomActions);
@@ -4023,16 +4027,21 @@ export class App {
   private async collectProjectTypeResult(project: ProjectSource, signal: AbortSignal, refreshDependencies: boolean): Promise<ProjectTypeResult> {
     const { files, skipped } = await this.collectProjectTypeInputs(project, signal, refreshDependencies);
     signal.throwIfAborted();
-    const diagnostics = await this.capabilities.checkProjectTypes(files);
+    // CodeMirror represents every line break as one UTF-16 code unit, including in files opened later.
+    const inputs = new Map(files.map(([path, source]) => [path, source.replace(/\r\n?/g, '\n')]));
+    const diagnostics = await this.capabilities.checkProjectTypes([...inputs]);
     signal.throwIfAborted();
     const byPath = new Map<string, ProjectTypeDiagnostic[]>();
+    const fixSources = new Map<string, string>();
     for (const diagnostic of diagnostics) {
       const path = diagnostic.path ?? '';
       const entries = byPath.get(path);
       if (entries) entries.push(diagnostic);
       else byPath.set(path, [diagnostic]);
+      const source = diagnostic.fixes?.length ? inputs.get(path) : undefined;
+      if (source !== undefined) fixSources.set(path, source);
     }
-    return { byPath, skipped };
+    return { byPath, fixSources, skipped };
   }
 
   private currentSyntaxIssues(tab: Tab): SyntaxIssue[] {
@@ -4046,9 +4055,15 @@ export class App {
     if (!tab || this.diffOpen || !this.editor.isShowing(tab)) return;
     const issues = [...this.currentSyntaxIssues(tab)];
     if (this.analysisResult?.tab === tab) issues.push(...this.analysisResult.issues);
-    for (const issue of this.projectTypeResult?.byPath.get(tab.path) ?? []) {
+    const compiler = this.projectTypeResult;
+    const fixSource = compiler?.fixSources.get(tab.path);
+    const currentFixes = fixSource !== undefined && fixSource === this.editor.getValue();
+    for (const issue of compiler?.byPath.get(tab.path) ?? []) {
       if (issue.line !== undefined && issue.column !== undefined) {
-        issues.push({ ...issue, line: issue.line, column: issue.column, message: `TS${issue.code} ${issue.message}` });
+        issues.push({
+          ...issue, line: issue.line, column: issue.column, rule: `TS${issue.code}`,
+          fixes: currentFixes ? issue.fixes : undefined,
+        });
       }
     }
     for (const group of this.agentDiagnostics.values()) {
@@ -4068,7 +4083,7 @@ export class App {
     if (project && typeStatus !== 'idle') {
       const syntaxIssues = tab && !this.diffOpen ? this.currentSyntaxIssues(tab) : [];
       if (tab && syntaxIssues.length) {
-        body.append(this.renderProblemList(tab.name, syntaxIssues, (line, column) => this.editor.goToLine(line, column)));
+        body.append(this.renderProblemList(tab.name, syntaxIssues, (line, column, issue) => this.editor.goToProblem(line, column, issue)));
       }
       this.renderProjectTypeProblems(project, body, actions);
       return;
@@ -4099,7 +4114,7 @@ export class App {
       if (!agentIssues && !hasAnalysis) body.append(this.emptyState('check', t('problems.emptyTitle'), t('problems.emptyText', { file: tab.name })));
       return;
     }
-    body.append(this.renderProblemList(tab.name, issues, (line, column) => this.editor.goToLine(line, column)));
+    body.append(this.renderProblemList(tab.name, issues, (line, column, issue) => this.editor.goToProblem(line, column, issue)));
   }
 
   private renderBrowserAnalysisProblems(tab: Tab, body: HTMLElement): boolean {
@@ -4113,7 +4128,7 @@ export class App {
     body.append(section);
     const issues = this.analysisResult?.tab === tab ? this.analysisResult.issues : null;
     if (issues?.length) {
-      section.append(this.renderProblemList(tab.name, issues, (line, column) => this.editor.goToLine(line, column)));
+      section.append(this.renderProblemList(tab.name, issues, (line, column, issue) => this.editor.goToProblem(line, column, issue)));
       return true;
     }
     const text = status === 'error'
@@ -4139,7 +4154,7 @@ export class App {
     const section = h('section', { class: 'project-problems', 'aria-label': t('agent.problems') },
       h('div', { class: 'problem-section-title', text: t('agent.problems') }));
     for (const [path, issues] of files) {
-      section.append(this.renderProblemList(path, issues, (line, column) => void this.goToProjectProblem(path, line, column)));
+      section.append(this.renderProblemList(path, issues, (line, column, issue) => void this.goToProjectProblem(path, line, column, issue)));
     }
     body.append(section);
     return true;
@@ -4192,7 +4207,9 @@ export class App {
       const label = path || t('problems.projectLabel');
       const group = h('details', { class: 'problem-group', open: index === 0 },
         h('summary', {}, h('span', { text: label }), h('small', { text: String(issues.length) })));
-      const navigate = paths.has(path) ? (line: number, column: number) => void this.goToProjectProblem(path, line, column) : undefined;
+      const navigate = paths.has(path)
+        ? (line: number, column: number, issue: ProblemTarget) => void this.goToProjectProblem(path, line, column, issue)
+        : undefined;
       const populate = () => group.append(this.renderProblemList(path ? basename(path) : label, issues, navigate));
       if (group.open) populate();
       else group.addEventListener('toggle', populate, { once: true });
@@ -4201,7 +4218,8 @@ export class App {
   }
 
   private renderProblemList(
-    label: string, issues: readonly (SyntaxIssue | ProjectTypeDiagnostic)[], navigate?: (line: number, column: number) => void,
+    label: string, issues: readonly (SyntaxIssue | ProjectTypeDiagnostic)[],
+    navigate?: (line: number, column: number, issue: ProblemTarget) => void,
   ): HTMLElement {
     const list = h('ul', { class: 'problem-list', 'aria-label': label });
     for (const issue of issues) {
@@ -4213,7 +4231,10 @@ export class App {
       const severity = t(warning ? 'problems.severityWarning' : 'problems.severityError');
       const accessibleLabel = `${severity}. ${location}. ${message}`;
       const row = navigate
-        ? h('button', { type: 'button', class: className, 'aria-label': accessibleLabel, onclick: () => navigate(issue.line ?? 1, issue.column ?? 1) })
+        ? h('button', {
+          type: 'button', class: className, 'aria-label': accessibleLabel,
+          onclick: () => navigate(issue.line ?? 1, issue.column ?? 1, { message: issue.message, rule }),
+        })
         : h('div', { class: className });
       row.append(
         h('span', { class: 'problem-icon', html: icon('warning', 14), title: severity, 'aria-hidden': 'true' }),
@@ -4225,13 +4246,13 @@ export class App {
     return list;
   }
 
-  private async goToProjectProblem(path: string, line: number, column: number): Promise<void> {
+  private async goToProjectProblem(path: string, line: number, column: number, issue?: ProblemTarget): Promise<void> {
     const project = this.state.project;
-    if (project) await this.goToProjectLocation(project, { path, line, column });
+    if (project) await this.goToProjectLocation(project, { path, line, column }, undefined, issue);
   }
 
   private async goToProjectLocation(
-    project: ProjectSource, { path, line, column }: ProjectCodeLocation, canOpen = () => true,
+    project: ProjectSource, { path, line, column }: ProjectCodeLocation, canOpen = () => true, issue?: ProblemTarget,
   ): Promise<boolean> {
     try {
       if (!project.files.includes(path) && !this.tabs.tabs.some((tab) => tab.path === path)
@@ -4251,7 +4272,8 @@ export class App {
     await this.editorLoad;
     const tab = this.tabs.active;
     if (this.state.project !== project || this.diffOpen || tab?.path !== path || !this.editor.isShowing(tab)) return false;
-    this.editor.goToLine(line, column);
+    if (issue) this.editor.goToProblem(line, column, issue);
+    else this.editor.goToLine(line, column);
     return true;
   }
 

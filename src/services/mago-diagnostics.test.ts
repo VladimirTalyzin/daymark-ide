@@ -28,6 +28,7 @@ describe('Mago browser diagnostics', () => {
       message: 'A problem was found',
       rule: 'undefined-variable',
       severity: 'warning',
+      source: 'Mago',
     }]);
   });
 

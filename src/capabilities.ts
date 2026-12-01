@@ -364,15 +364,15 @@ export class CapabilityManager {
     return this.checkFile(syntaxCapabilityId(language), source);
   }
 
-  checkAnalysis(language: WorkerLanguage, source: string): Promise<SyntaxIssue[]> {
-    return this.checkFile(analysisCapabilityId(language), source);
+  checkAnalysis(language: WorkerLanguage, source: string, path: string): Promise<SyntaxIssue[]> {
+    return this.checkFile(analysisCapabilityId(language), source, path);
   }
 
-  private async checkFile(id: FileCheckCapabilityId, source: string): Promise<SyntaxIssue[]> {
+  private async checkFile(id: FileCheckCapabilityId, source: string, path?: string): Promise<SyntaxIssue[]> {
     const checker = this.fileCheckers.get(id);
     if (!checker) return [];
     try {
-      return await checker.check(source);
+      return await checker.check(source, path);
     } catch (error) {
       if (this.fileCheckers.get(id) === checker) this.failFileChecker(id, error);
       throw error;

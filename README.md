@@ -125,7 +125,9 @@ Enable **Ruff WASM (Python)** or **Mago WASM (PHP)** in **Capabilities** (`Alt+4
 
 В «Возможностях» (`Alt+4`) можно включить **Ruff WASM (Python)** и **Mago WASM (PHP)**. Они проверяют открытую вкладку с несохранёнными правками прямо в браузере. В «Проблемах» (`Alt+7`) видны коды правил и места в файле. Жёлтые метки у полосы прокрутки ведут к предупреждениям, красные — к ошибкам.
 
-**TypeScript types (tsc)** is off by default and supports **Load on startup**. The checker loads the TypeScript 6.0.3 compiler and its standard type definitions in a worker. It follows `tsconfig.json` and project references, uses compiler defaults when no configuration is present and runs in `noEmit` mode. **Problems** groups project diagnostics by file. `F2` and `Shift+F2` move between errors in the current file.
+Click an underlined diagnostic or its row in **Problems** to see its rule, any extra context, and documentation when available. `Ctrl/Cmd + .` opens the same details at the cursor. Choose an available quick fix to edit the current file. Use Undo to revert it.
+
+**TypeScript types (tsc)** is off by default and supports **Load on startup**. The checker loads the TypeScript 6.0.3 compiler and its standard type definitions in a worker. It follows `tsconfig.json` or `jsconfig.json` and project references, uses compiler defaults when no configuration is present and runs in `noEmit` mode. Enable `checkJs` in the project configuration for JavaScript diagnostics and fixes. **Problems** groups project diagnostics by file. `F2` and `Shift+F2` move between errors in the current file.
 
 The check uses current text from open editors, including unsaved edits. For a local project, Daymark can read type declarations and package metadata from accessible `node_modules` folders inside the selected folder. For a GitHub project, dependency types come from the repository and its Daymark working copy. Packages that ship JavaScript alone may be reported as unresolved.
 
@@ -133,7 +135,9 @@ In a TypeScript file, place the cursor on a symbol and choose **Go to TypeScript
 
 Откройте «Возможности» (`Alt+4`) и включите проверку нужного языка. Редактор подчеркнёт синтаксические ошибки в текущем файле. Нажмите на счётчик ошибок в правом верхнем углу редактора, чтобы открыть панель «Проблемы» (`Alt+7`). Чтобы перейти к ошибке, выберите её в списке или нажмите на красную отметку на полосе прокрутки редактора. Для перехода к следующей ошибке нажмите `F2`, к предыдущей — `Shift+F2`. В macOS также работают `Control+Command+↓` и `Control+Command+↑`. Проверка JavaScript и TypeScript использует парсер редактора, PHP и Python загружают отдельные инструменты. Если инструмент нужен при каждом запуске, отметьте «Загружать при запуске» на его карточке.
 
-«Типы TypeScript (tsc)» по умолчанию выключены. На карточке можно включить «Загружать при запуске». Компилятор и стандартные объявления типов загружаются в отдельный воркер. Компилятор учитывает `tsconfig.json` и ссылки на другие проекты, при отсутствии конфигурации использует стандартные настройки и работает в режиме `noEmit`. Панель «Проблемы» группирует диагностику проекта по файлам. `F2` и `Shift+F2` перемещают между ошибками текущего файла.
+Нажмите на подчёркивание в коде или на строку в «Проблемах», чтобы увидеть код правила, пояснение и ссылку на документацию, если они доступны. `Ctrl/Cmd + .` открывает ту же карточку под курсором. Выберите доступное быстрое исправление, чтобы изменить текущий файл. Правку можно отменить обычной командой отмены.
+
+«Типы TypeScript (tsc)» по умолчанию выключены. На карточке можно включить «Загружать при запуске». Компилятор и стандартные объявления типов загружаются в отдельный воркер. Компилятор учитывает `tsconfig.json` или `jsconfig.json` и ссылки на другие проекты, при отсутствии конфигурации использует стандартные настройки и работает в режиме `noEmit`. Для диагностики и исправлений JavaScript включите `checkJs` в конфигурации проекта. Панель «Проблемы» группирует диагностику проекта по файлам. `F2` и `Shift+F2` перемещают между ошибками текущего файла.
 
 Поставьте курсор на имя в файле TypeScript и выберите в палитре команд «Перейти к определению в TypeScript». Daymark учитывает настройки импортов из `tsconfig.json` и несохранённый текст открытых вкладок. Команда «Вернуться после перехода к определению» возвращает курсор на исходное место. Для навигации компилятор загружается по запросу, даже если диагностика выключена.
 
@@ -156,6 +160,7 @@ In a TypeScript file, place the cursor on a symbol and choose **Go to TypeScript
 | Console | `Alt + 5` |
 | Terminal | `Alt + 6` |
 | Problems | `Alt + 7` |
+| Problem details and quick fixes | `Ctrl/Cmd + .` |
 | Next error | `F2`, or `Control + Command + ↓` on macOS |
 | Previous error | `Shift + F2`, or `Control + Command + ↑` on macOS |
 | Go to TypeScript definition | `Ctrl/Cmd + Shift + .`, or `F12` |

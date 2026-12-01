@@ -1,6 +1,6 @@
 import type { SyntaxIssue, SyntaxRequest, SyntaxResponse } from './syntax';
 
-type Check = (source: string) => SyntaxIssue[];
+type Check = (source: string, path?: string) => SyntaxIssue[];
 
 interface SyntaxWorkerScope {
   onmessage: (event: MessageEvent<SyntaxRequest>) => void;
@@ -15,9 +15,9 @@ export async function startSyntaxWorker(initialize: () => Check | Promise<Check>
   const scope = self as unknown as SyntaxWorkerScope;
   try {
     const check = await initialize();
-    scope.onmessage = ({ data: { id, source } }) => {
+    scope.onmessage = ({ data: { id, source, path } }) => {
       try {
-        scope.postMessage({ type: 'result', id, issues: check(source) });
+        scope.postMessage({ type: 'result', id, issues: check(source, path) });
       } catch (error) {
         scope.postMessage({ type: 'check-error', id, message: errorMessage(error) });
       }

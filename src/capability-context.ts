@@ -20,7 +20,7 @@ const GENERATED_OR_DEPENDENCY_PATH = /(?:^|\/)(?:\.git|node_modules|vendor|\.ven
 const LANGUAGE_CAPABILITIES: Record<ContextLanguage, readonly string[]> = {
   php: ['php-syntax', 'mago', 'php'],
   python: ['python-syntax', 'ruff', 'python', 'jupyter'],
-  javascript: ['javascript-syntax'],
+  javascript: ['javascript-syntax', 'typescript-project'],
   typescript: ['typescript-syntax', 'typescript-project'],
   jupyter: ['jupyter', 'python', 'python-syntax'],
 };

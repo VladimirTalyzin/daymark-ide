@@ -1,7 +1,26 @@
 export type SyntaxLanguage = 'php' | 'python';
 
+/** An edit in the analyzed source, using absolute UTF-16 offsets and an exclusive end. */
+export interface DiagnosticEdit {
+  from: number;
+  to: number;
+  insert: string;
+}
+
+export interface DiagnosticFix {
+  title: string;
+  edits: DiagnosticEdit[];
+}
+
+export interface DiagnosticMetadata {
+  source?: string;
+  details?: string[];
+  documentationUrl?: string;
+  fixes?: DiagnosticFix[];
+}
+
 /** One-based UTF-16 positions with an exclusive end, where available. */
-export interface SyntaxIssue {
+export interface SyntaxIssue extends DiagnosticMetadata {
   line: number;
   column: number;
   endLine?: number;
@@ -14,6 +33,7 @@ export interface SyntaxIssue {
 export interface SyntaxRequest {
   id: number;
   source: string;
+  path?: string;
 }
 
 export type SyntaxResponse =
@@ -73,12 +93,12 @@ export class FileChecker {
     return this.startup;
   }
 
-  async check(source: string): Promise<SyntaxIssue[]> {
+  async check(source: string, path?: string): Promise<SyntaxIssue[]> {
     await this.ready();
     if (this.stopped) throw this.stopped;
     const id = ++this.nextRequest;
     return new Promise((resolve, reject) => {
-      this.worker.postMessage({ id, source } satisfies SyntaxRequest);
+      this.worker.postMessage({ id, source, path } satisfies SyntaxRequest);
       this.pending.set(id, { resolve, reject });
     });
   }

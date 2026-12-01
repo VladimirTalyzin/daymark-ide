@@ -1,11 +1,14 @@
 import ts from 'typescript-browser';
 import type { ProjectCodeLocation, ProjectTypeDiagnostic, ProjectTypeFiles } from './project-typescript';
+import type { DiagnosticFix } from './syntax';
 
 const WORKSPACE = '/workspace';
 const LIBRARY = '/typescript';
-const CONFIG = 'tsconfig.json';
+const TYPESCRIPT_CONFIG = 'tsconfig.json';
+const CONFIG_NAMES = [TYPESCRIPT_CONFIG, 'jsconfig.json'];
 const DEFAULT_EXTENSIONS = ['.ts', '.tsx', '.cts', '.mts'];
 const WORKSPACE_IGNORED = ['**/node_modules', '**/.git'];
+const fixableCodes = new Set(ts.getSupportedCodeFixes().map(Number));
 
 const compilerLibraries = import.meta.glob<string>('/node_modules/typescript-browser/lib/lib*.d.ts', {
   eager: true,
@@ -87,10 +90,16 @@ class ProjectFiles {
     matchFiles(this.absolute(path), extensions, excludes, includes, true, WORKSPACE, depth,
       (directory) => this.directories.get(directory) ?? { files: [], directories: [] }, normalizePath);
 
+  configInDirectory(directory: string): string | undefined {
+    return CONFIG_NAMES.map((name) => `${directory}/${name}`).find(this.fileExists);
+  }
+
   configFiles(): string[] {
-    const root = `${WORKSPACE}/${CONFIG}`;
+    const root = `${WORKSPACE}/${TYPESCRIPT_CONFIG}`;
     if (this.fileExists(root)) return [root];
-    return this.readDirectory(WORKSPACE, ['.json'], WORKSPACE_IGNORED, [`**/${CONFIG}`]);
+    const patterns = CONFIG_NAMES.map((name) => `**/${name}`);
+    return this.readDirectory(WORKSPACE, ['.json'], WORKSPACE_IGNORED, patterns)
+      .filter((path) => this.configInDirectory(path.slice(0, path.lastIndexOf('/'))) === path);
   }
 
   parseConfig(path: string, onError: (diagnostic: ts.Diagnostic) => void = () => {}): ts.ParsedCommandLine | undefined {
@@ -111,6 +120,15 @@ function projectPath(fileName: string | undefined): string | undefined {
   return fileName?.startsWith(`${WORKSPACE}/`) ? fileName.slice(WORKSPACE.length + 1) : undefined;
 }
 
+function relatedMessage(diagnostic: ts.DiagnosticRelatedInformation): string {
+  const message = ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n');
+  const { file, start } = diagnostic;
+  const path = projectPath(file?.fileName);
+  if (!file || !path || start === undefined) return message;
+  const { line, character } = file.getLineAndCharacterOfPosition(start);
+  return `${path}:${line + 1}:${character + 1} ${message}`;
+}
+
 function toProjectDiagnostic(
   diagnostic: ts.Diagnostic,
   syntax: boolean,
@@ -121,7 +139,9 @@ function toProjectDiagnostic(
     path: projectPath(file?.fileName ?? configPath),
     code: diagnostic.code,
     message: ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n'),
+    source: 'TypeScript',
   };
+  if (diagnostic.relatedInformation?.length) issue.details = diagnostic.relatedInformation.map(relatedMessage);
   if (syntax) issue.syntax = true;
   if (file && issue.path && start !== undefined) {
     const from = file.getLineAndCharacterOfPosition(start);
@@ -134,15 +154,73 @@ function toProjectDiagnostic(
   return issue;
 }
 
+function createProjectLanguageService(
+  files: ProjectFiles,
+  rootNames: readonly string[],
+  options: ts.CompilerOptions,
+  parseConfig: (path: string) => ts.ParsedCommandLine | undefined,
+  references?: readonly ts.ProjectReference[],
+): ts.LanguageService {
+  const host: ts.LanguageServiceHost & { useSourceOfProjectReferenceRedirect(): boolean } = {
+    getCompilationSettings: () => options,
+    getScriptFileNames: () => [...rootNames],
+    getScriptVersion: () => '0',
+    getProjectVersion: () => '0',
+    getScriptSnapshot: (name) => {
+      const text = files.readFile(name);
+      return text === undefined ? undefined : ts.ScriptSnapshot.fromString(text);
+    },
+    getCurrentDirectory: () => WORKSPACE,
+    getDefaultLibFileName: () => `${LIBRARY}/${ts.getDefaultLibFileName(options)}`,
+    useCaseSensitiveFileNames: () => true,
+    fileExists: files.fileExists,
+    readFile: files.readFile,
+    readDirectory: files.readDirectory,
+    directoryExists: files.directoryExists,
+    getDirectories: files.getDirectories,
+    getProjectReferences: () => references,
+    getParsedCommandLine: parseConfig,
+    useSourceOfProjectReferenceRedirect: () => true,
+  };
+  return ts.createLanguageService(host);
+}
+
+function diagnosticFixes(service: ts.LanguageService, diagnostic: ts.Diagnostic): DiagnosticFix[] {
+  const { file, start, length, code } = diagnostic;
+  if (!file || start === undefined || !fixableCodes.has(code)) return [];
+  const fileName = file.fileName;
+  try {
+    const format = ts.getDefaultFormatCodeSettings(file.text.includes('\r\n') ? '\r\n' : '\n');
+    return service.getCodeFixesAtPosition(fileName, start, start + (length ?? 0), [code], format, {}).flatMap((action) => {
+      const [change] = action.changes;
+      if (action.fixName === 'disableJsDiagnostics' || action.commands?.length || action.changes.length !== 1 || change.isNewFile
+        || change.fileName !== fileName || !change.textChanges.length) return [];
+      return [{
+        title: action.description,
+        edits: change.textChanges.map(({ span, newText }) => ({ from: span.start, to: span.start + span.length, insert: newText })),
+      }];
+    });
+  } catch {
+    // A code fix can require features unavailable in a browser project. Keep the diagnostic.
+    return [];
+  }
+}
+
 export function checkTypeScriptProject(input: ProjectTypeFiles): ProjectTypeDiagnostic[] {
   const files = new ProjectFiles(input);
   const diagnostics = new Map<string, ProjectTypeDiagnostic>();
   const parsedConfigs = new Map<string, ts.ParsedCommandLine | undefined>();
 
-  const addDiagnostic = (diagnostic: ts.Diagnostic, syntax = false, configPath?: string) => {
+  const addDiagnostic = (diagnostic: ts.Diagnostic, syntax = false, configPath?: string, service?: ts.LanguageService) => {
     const issue = toProjectDiagnostic(diagnostic, syntax, configPath);
     const key = JSON.stringify([issue.path, issue.line, issue.column, issue.code, issue.message]);
-    if (!diagnostics.has(key) || syntax) diagnostics.set(key, issue);
+    const previous = diagnostics.get(key);
+    if (previous?.syntax || (previous?.fixes && !syntax)) return;
+    if (service && issue.path && !issue.path.split('/').includes('node_modules')) {
+      const fixes = diagnosticFixes(service, diagnostic);
+      if (fixes.length) issue.fixes = fixes;
+    }
+    if (!previous || syntax || issue.fixes) diagnostics.set(key, issue);
   };
 
   function parseConfig(path: string): ts.ParsedCommandLine | undefined {
@@ -153,43 +231,25 @@ export function checkTypeScriptProject(input: ProjectTypeFiles): ProjectTypeDiag
     return parsedConfigs.get(configPath);
   }
 
-  const host: ts.CompilerHost & { useSourceOfProjectReferenceRedirect(): boolean } = {
-    getSourceFile: (path, options) => {
-      const text = files.readFile(path);
-      return text === undefined ? undefined : ts.createSourceFile(path, text, options);
-    },
-    useCaseSensitiveFileNames: () => true,
-    getCanonicalFileName: (fileName) => fileName,
-    getCurrentDirectory: () => WORKSPACE,
-    getDefaultLibFileName: (options) => `${LIBRARY}/${ts.getDefaultLibFileName(options)}`,
-    getDefaultLibLocation: () => LIBRARY,
-    fileExists: files.fileExists,
-    readFile: files.readFile,
-    readDirectory: files.readDirectory,
-    directoryExists: files.directoryExists,
-    getDirectories: files.getDirectories,
-    getNewLine: () => '\n',
-    getParsedCommandLine: parseConfig,
-    useSourceOfProjectReferenceRedirect: () => true,
-    writeFile: () => {},
-  };
-
   const inspect = (
     rootNames: readonly string[],
     options: ts.CompilerOptions,
     parsed?: ts.ParsedCommandLine,
     configPath?: string,
   ) => {
-    const program = ts.createProgram({
-      rootNames,
-      options: { ...options, noEmit: true },
-      host,
-      projectReferences: parsed?.projectReferences,
-      configFileParsingDiagnostics: parsed?.errors,
-    });
-    const syntax = new Set<ts.Diagnostic>(program.getSyntacticDiagnostics());
-    for (const diagnostic of ts.getPreEmitDiagnostics(program)) {
-      addDiagnostic(diagnostic, syntax.has(diagnostic), configPath);
+    const service = createProjectLanguageService(files, rootNames, { ...options, noEmit: true }, parseConfig, parsed?.projectReferences);
+    try {
+      const program = service.getProgram();
+      if (!program) return;
+      const syntax = new Set<ts.Diagnostic>(program.getSyntacticDiagnostics());
+      const preEmit = ts.getPreEmitDiagnostics(program);
+      const configDiagnostics = new Set(parsed?.errors);
+      const issues = configDiagnostics.size ? ts.sortAndDeduplicateDiagnostics([...configDiagnostics, ...preEmit]) : preEmit;
+      for (const diagnostic of issues) {
+        addDiagnostic(diagnostic, syntax.has(diagnostic), configPath, configDiagnostics.has(diagnostic) ? undefined : service);
+      }
+    } finally {
+      service.dispose();
     }
   };
 
@@ -239,8 +299,8 @@ export function findTypeScriptDefinitions(input: ProjectTypeFiles, path: string,
   let config: ts.ParsedCommandLine | undefined;
   for (let directory = fileName.slice(0, fileName.lastIndexOf('/')); directory.startsWith(WORKSPACE);
     directory = directory.slice(0, directory.lastIndexOf('/'))) {
-    const configPath = `${directory}/${CONFIG}`;
-    if (files.fileExists(configPath)) config = containingConfig(configPath);
+    const configPath = files.configInDirectory(directory);
+    if (configPath) config = containingConfig(configPath);
     if (config) break;
   }
   if (!config) {
@@ -252,27 +312,7 @@ export function findTypeScriptDefinitions(input: ProjectTypeFiles, path: string,
   const options = { ...config?.options, noEmit: true };
   const projectRoots = config?.fileNames ?? files.readDirectory(WORKSPACE, DEFAULT_EXTENSIONS, WORKSPACE_IGNORED, ['**/*']);
   const rootNames = projectRoots.includes(fileName) ? projectRoots : [...projectRoots, fileName];
-  const host: ts.LanguageServiceHost & { useSourceOfProjectReferenceRedirect(): boolean } = {
-    getCompilationSettings: () => options,
-    getScriptFileNames: () => rootNames,
-    getScriptVersion: () => '0',
-    getScriptSnapshot: (name) => {
-      const text = files.readFile(name);
-      return text === undefined ? undefined : ts.ScriptSnapshot.fromString(text);
-    },
-    getCurrentDirectory: () => WORKSPACE,
-    getDefaultLibFileName: () => `${LIBRARY}/${ts.getDefaultLibFileName(options)}`,
-    useCaseSensitiveFileNames: () => true,
-    fileExists: files.fileExists,
-    readFile: files.readFile,
-    readDirectory: files.readDirectory,
-    directoryExists: files.directoryExists,
-    getDirectories: files.getDirectories,
-    getProjectReferences: () => config?.projectReferences,
-    getParsedCommandLine: parseConfig,
-    useSourceOfProjectReferenceRedirect: () => true,
-  };
-  const service = ts.createLanguageService(host);
+  const service = createProjectLanguageService(files, rootNames, options, parseConfig, config?.projectReferences);
   try {
     const definitions = service.getDefinitionAtPosition(fileName, offset) ?? [];
     const program = service.getProgram();

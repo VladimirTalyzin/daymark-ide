@@ -17,5 +17,6 @@ void startSyntaxWorker(async () => {
   bindings.__wbg_set_wasm(instance.exports);
   (instance.exports.__wbindgen_start as () => void)();
 
-  return (source) => magoDiagnostics(source, bindings.run(source, { phpVersion: '8.5' }));
+  const ruleDescriptions = new Map(bindings.getRules().map(({ code, description }) => [code, description]));
+  return (source) => magoDiagnostics(source, bindings.run(source, { phpVersion: '8.5' }), ruleDescriptions);
 });

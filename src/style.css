@@ -532,6 +532,23 @@ button:disabled { cursor: default; }
 }
 .editor-host .cm-editor .cm-lintPoint-warning::after { border-bottom-color: var(--amber); }
 .editor-host .cm-editor .cm-diagnostic-warning { border-left-color: var(--amber); }
+.has-diagnostic-details .cm-tooltip-hover:has(.cm-tooltip-lint) { visibility: hidden; }
+.editor-diagnostic-details {
+  width: min(420px, calc(100vw - 32px)); max-height: min(360px, 60vh); overflow: auto;
+  padding: 10px 12px; font-family: var(--font); overflow-wrap: anywhere;
+}
+.editor-diagnostic-details:focus { outline: none; }
+.editor-diagnostic-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-weight: 650; }
+.editor-diagnostic-header .icon-btn { width: 24px; height: 24px; font-size: 18px; }
+.editor-diagnostic-entry { display: grid; justify-items: start; gap: 6px; padding: 8px 0 2px; }
+.editor-diagnostic-entry + .editor-diagnostic-entry { margin-top: 8px; border-top: 1px solid var(--border); }
+.editor-diagnostic-source { color: var(--text-2); font-size: 11px; font-weight: 650; }
+.editor-diagnostic-message, .editor-diagnostic-note { margin: 0; white-space: pre-wrap; }
+.editor-diagnostic-note { color: var(--text-2); font-size: 12px; }
+.editor-diagnostic-entry a { color: var(--syn-link); text-decoration: underline; font-size: 12px; }
+.editor-diagnostic-fixes { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; width: 100%; margin-top: 3px; }
+.editor-diagnostic-fixes .editor-diagnostic-source { flex-basis: 100%; }
+.editor-diagnostic-fixes .btn { max-width: 100%; height: auto; min-height: 25px; padding-block: 4px; white-space: normal; text-align: left; }
 .editor-wrap:not(.has-tab) .editor-host { visibility: hidden; }
 .editor-error-overview { position: absolute; z-index: 4; width: 10px; pointer-events: none; }
 .editor-error-overview.has-mixed-markers { width: 20px; }

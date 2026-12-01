@@ -16,7 +16,13 @@ void startSyntaxWorker(() => {
     } catch (error) {
       if (!(error instanceof SyntaxError)) throw error;
       const { lineNumber = 1, columnNumber = 0, message } = error as PhpSyntaxError;
-      return [{ line: lineNumber, column: columnNumber + 1, message }];
+      return [{
+        line: lineNumber,
+        column: columnNumber + 1,
+        message,
+        source: 'PHP parser',
+        documentationUrl: 'https://www.php.net/manual/en/langref.php',
+      }];
     }
   };
 });

@@ -3,12 +3,13 @@ import type { Extension } from '@codemirror/state';
 import { Annotation, Compartment, EditorState, Transaction } from '@codemirror/state';
 import { EditorView, type ViewUpdate } from '@codemirror/view';
 import { ensureSyntaxTree, HighlightStyle, indentUnit, syntaxHighlighting } from '@codemirror/language';
-import { forEachDiagnostic, linter, setDiagnosticsEffect, type Diagnostic } from '@codemirror/lint';
+import { forEachDiagnostic, linter, setDiagnosticsEffect } from '@codemirror/lint';
 import { tags } from '@lezer/highlight';
 import type { ProjectSource, Tab } from './types';
 import { extname } from './dom';
 import { i18n, t } from './i18n';
 import { phrasesFor } from './editor/phrases';
+import { diagnosticDetails, editorDiagnostic, showDiagnosticAt } from './editor/diagnostic-details';
 import { errorOverview } from './editor/error-overview';
 import { syntaxLanguageFor } from './capability-context';
 import type { SyntaxIssue } from './services/syntax';
@@ -189,6 +190,7 @@ export class EditorHost {
   constructor(private readonly host: HTMLElement, private readonly callbacks: EditorCallbacks) {
     this.diagnosticsExtension = [
       linter(null),
+      diagnosticDetails,
       EditorState.transactionExtender.of((transaction) =>
         transaction.docChanged ? { effects: setDiagnosticsEffect.of([]) } : null,
       ),
@@ -363,6 +365,7 @@ export class EditorHost {
           endLine: end.number,
           endColumn: to - end.from + 1,
           message,
+          source: 'CodeMirror',
         });
         return false;
       },
@@ -378,7 +381,7 @@ export class EditorHost {
       if (enabled) this.view.dispatch({ effects: diagnosticsCompartment.reconfigure([]) });
       return;
     }
-    const markers = diagnostics.map((diagnostic): Diagnostic => {
+    const markers = diagnostics.map((diagnostic) => {
       const from = documentPosition(state, diagnostic.line, diagnostic.column);
       let to = from;
       if (diagnostic.endColumn !== undefined) {
@@ -390,7 +393,7 @@ export class EditorHost {
         const point = line.text.codePointAt(from - line.from);
         if (point !== undefined) to += point > 0xffff ? 2 : 1;
       }
-      return { from, to, severity: diagnostic.severity ?? 'error', message: diagnostic.message };
+      return editorDiagnostic(diagnostic, state.doc, from, to);
     });
     const setMarkers = setDiagnosticsEffect.of(markers);
     const effects = enabled ? setMarkers : [diagnosticsCompartment.reconfigure(this.diagnosticsExtension), setMarkers];
@@ -399,6 +402,12 @@ export class EditorHost {
 
   goToLine(lineNumber: number, column = 1): void {
     this.goToPosition(documentPosition(this.view.state, lineNumber, column));
+  }
+
+  goToProblem(line: number, column: number, issue: Pick<SyntaxIssue, 'message' | 'rule'>): void {
+    const position = documentPosition(this.view.state, line, column);
+    this.goToPosition(position);
+    showDiagnosticAt(this.view, position, issue);
   }
 
   goToError(tab: Tab, direction: 1 | -1): boolean {
