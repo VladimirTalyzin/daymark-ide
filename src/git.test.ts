@@ -1,9 +1,26 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { GitController } from './git/controller';
 import { GitHubError, type GitHubCommit, type GitHubRepo, type GitHubTreeEntry } from './git/github';
-import { loadOverlay, loadPending, savePending, saveRemote, writeOverlay, type PendingCommit } from './git/storage';
+import { t } from './i18n';
+import { loadOverlay, loadPending, savePending, saveRemote, writeOverlay, type PendingCommit, type RemoteConfig } from './git/storage';
+import type { StagedFile } from './git/staging';
 import { gitBlobSha } from './git/utils';
 import type { FileNode, ProjectSource } from './types';
+
+const stagedByBranch = vi.hoisted(() => new Map<string, Map<string, StagedFile>>());
+
+vi.mock('./git/staging', () => {
+  const key = ({ owner, repo, branch }: RemoteConfig) => `${owner}/${repo}@${branch}`;
+  return {
+    readStaging: async (remote: RemoteConfig) => new Map(stagedByBranch.get(key(remote))),
+    updateStaging: async (remote: RemoteConfig, change: (files: Map<string, StagedFile>) => void) => {
+      const files = new Map(stagedByBranch.get(key(remote)));
+      change(files);
+      stagedByBranch.set(key(remote), files);
+      return new Map(files);
+    },
+  };
+});
 
 function memoryStorage(): Storage {
   const map = new Map<string, string>();
@@ -56,6 +73,7 @@ function blob(path: string): GitHubTreeEntry {
 describe('GitController', () => {
   beforeEach(() => {
     vi.stubGlobal('localStorage', memoryStorage());
+    stagedByBranch.clear();
   });
 
   it('creates a dangling commit and pushes the branch ref', async () => {
@@ -91,14 +109,12 @@ describe('GitController', () => {
     vi.spyOn(controller.client, 'getRepo').mockResolvedValue(repo);
     vi.spyOn(controller.client, 'getBranch').mockResolvedValue({ name: 'main', commit: baseCommit });
     vi.spyOn(controller.client, 'getCommit').mockResolvedValue(baseCommit);
+    let newTree: GitHubTreeEntry[] = [];
     vi.spyOn(controller.client, 'getTree').mockImplementation(async (_owner, _repo, sha) => {
-      if (sha === 'new-tree') {
-        return await Promise.all(Object.entries(content).map(async ([path, value]) => ({
-          path, mode: '100644', type: 'blob' as const, sha: await gitBlobSha(value),
-        })));
-      }
+      if (sha === 'new-tree') return newTree;
       return baseTree;
     });
+    vi.spyOn(controller.client, 'getBlobText').mockResolvedValue('const a = 1;\n');
     vi.spyOn(controller.client, 'getUser').mockResolvedValue({ login: 'tester', name: 'Tester', email: 'tester@example.com' });
     const blobs: string[] = [];
     const createBlob = vi.spyOn(controller.client, 'createBlob').mockImplementation(async (_owner, _repo, value) => {
@@ -106,7 +122,14 @@ describe('GitController', () => {
       blobs.push(sha);
       return sha;
     });
-    const createTree = vi.spyOn(controller.client, 'createTree').mockResolvedValue('new-tree');
+    const createTree = vi.spyOn(controller.client, 'createTree').mockImplementation(async (_owner, _repo, entries) => {
+      const paths = new Set(entries.map(({ path }) => path));
+      newTree = [...baseTree.filter(({ path }) => !paths.has(path))];
+      for (const { path, sha, mode } of entries) {
+        if (sha) newTree.push({ path, sha, mode: mode ?? '100644', type: 'blob' });
+      }
+      return 'new-tree';
+    });
     const createCommit = vi.spyOn(controller.client, 'createCommit').mockResolvedValue({
       sha: 'commit-1', message: 'Change a', author: null, committer: null, tree: { sha: 'new-tree' },
     });
@@ -119,12 +142,24 @@ describe('GitController', () => {
     await controller.refreshStatus();
     expect(controller.files.map((file) => [file.path, file.status])).toEqual([['src/a.ts', 'modified']]);
 
-    controller.stage('src/a.ts');
+    await controller.stage('src/a.ts');
+    content['src/a.ts'] = 'const a = 1;\n';
+    await controller.refreshStatus();
     expect(controller.stagedCount).toBe(1);
+    expect(controller.files).toEqual([]);
+    expect(controller.unstagedFiles).toEqual([{ path: 'src/a.ts', status: 'modified', staged: false }]);
+    await expect(controller.getDiff('src/a.ts', 'staged')).resolves.toEqual({
+      original: 'const a = 1;\n', modified: 'const a = 2;\n',
+    });
+    await expect(controller.getDiff('src/a.ts', 'working-staged')).resolves.toEqual({
+      original: 'const a = 2;\n', modified: 'const a = 1;\n',
+    });
     const pending = await controller.commit('Change a');
     expect(pending.sha).toBe('commit-1');
     expect(controller.pending).toHaveLength(1);
     expect(controller.headSha).toBe('commit-1');
+    expect(controller.stagedCount).toBe(0);
+    expect(controller.unstagedFiles).toEqual([{ path: 'src/a.ts', status: 'modified', staged: false }]);
     expect(createBlob).toHaveBeenCalledTimes(1);
     expect(blobs[0]).toBe(await gitBlobSha('const a = 2;\n'));
     expect(createTree).toHaveBeenCalledWith('test', 'repo', [{ path: 'src/a.ts', mode: '100644', type: 'blob', sha: blobs[0] }], 'base-tree');
@@ -216,11 +251,92 @@ describe('GitController', () => {
     expect(git.files.map(({ path, status }) => [path, status])).toEqual([
       ['gone-before-refresh.ts', 'deleted'], ['gone-from-tree.ts', 'deleted'],
     ]);
-    git.stage('gone-from-tree.ts');
     restored = true;
-    const createTree = vi.spyOn(git.client, 'createTree');
-    await expect(git.commit('Delete file')).rejects.toThrow('gone-from-tree.ts');
-    expect(createTree).not.toHaveBeenCalled();
+    await expect(git.stage('gone-from-tree.ts')).rejects.toThrow('gone-from-tree.ts');
+    expect(git.stagedCount).toBe(0);
+  });
+
+  it('keeps a staged deletion when a file is recreated before commit', async () => {
+    const path = 'deleted.ts';
+    const project = source({
+      kind: 'local', files: [],
+      async readFile() { return 'new working file'; },
+      async fileExists() { return project.files.includes(path); },
+    });
+    const git = configuredController(project, [blob(path)]);
+    await git.load();
+    await git.stage(path);
+    project.files.push(path);
+    await git.refreshStatus();
+    expect(git.stagedFiles).toEqual([{ path, status: 'deleted', staged: true }]);
+    expect(git.unstagedFiles).toEqual([{ path, status: 'added', staged: false }]);
+    const createBlob = vi.spyOn(git.client, 'createBlob');
+    const createTree = vi.spyOn(git.client, 'createTree').mockResolvedValue('new-tree');
+    vi.spyOn(git.client, 'createCommit').mockResolvedValue(remoteCommit('delete'));
+    await git.commit('Delete file');
+    expect(createBlob).not.toHaveBeenCalled();
+    expect(createTree).toHaveBeenCalledWith('test', 'repo', [{ path, mode: '100644', type: 'blob', sha: null }], 'base-tree');
+  });
+
+  it('recovers snapshots on reload, isolates branches, and requires review of path-only staging', async () => {
+    let value = 'old';
+    const project = source({ files: ['file.ts'], async readFile() { return value; } });
+    localStorage.setItem('daymark.git.staged.test/repo@main', JSON.stringify(['file.ts']));
+    const git = configuredController(project);
+    await git.load();
+    expect(git.legacyStagedPaths).toEqual(['file.ts']);
+    await expect(git.commit('Do not silently migrate')).rejects.toThrow();
+    expect(await git.stageAll()).toBe(1);
+    expect(git.legacyStagedPaths).toEqual([]);
+    value = 'changed after Stage';
+
+    const feature = configuredController(project, [], 'feature/next');
+    await feature.load();
+    expect(feature.stagedCount).toBe(0);
+    expect(feature.pullRequestUrl()).toBe('https://github.com/test/repo/compare/main...feature%2Fnext?expand=1');
+
+    const reloaded = configuredController(project);
+    await reloaded.load();
+    expect(reloaded.pullRequestUrl()).toBeUndefined();
+    expect(reloaded.stagedCount).toBe(1);
+    expect(reloaded.unstagedFiles).toEqual([{ path: 'file.ts', status: 'modified', staged: false }]);
+    await expect(reloaded.getDiff('file.ts', 'staged')).resolves.toEqual({ original: '', modified: 'old' });
+  });
+
+  it('keeps staged bytes after a failed upload and does not commit later edits on retry', async () => {
+    let value = 'approved';
+    const git = configuredController(source({ files: ['file.ts'], async readFile() { return value; } }));
+    await git.load();
+    await git.stage('file.ts');
+    const upload = vi.spyOn(git.client, 'createBlob').mockRejectedValueOnce(new Error('Connection interrupted'))
+      .mockResolvedValueOnce('new-blob');
+    await expect(git.commit('Approved')).rejects.toThrow('Connection interrupted');
+    expect(git.stagedCount).toBe(1);
+    value = 'later edit';
+    vi.spyOn(git.client, 'createTree').mockResolvedValue('new-tree');
+    vi.spyOn(git.client, 'createCommit').mockResolvedValue(remoteCommit('approved'));
+    await git.commit('Approved');
+    expect(upload.mock.calls).toEqual([
+      ['test', 'repo', 'approved'],
+      ['test', 'repo', 'approved'],
+    ]);
+  });
+
+  it('requires review if another controller updates the staged snapshot', async () => {
+    let value = 'reviewed';
+    const project = source({ files: ['file.ts'], async readFile() { return value; } });
+    const git = configuredController(project);
+    await git.load();
+    await git.stage('file.ts');
+    value = 'staged elsewhere';
+    const other = configuredController(project);
+    await other.load();
+    await other.stage('file.ts');
+
+    const upload = vi.spyOn(git.client, 'createBlob');
+    await expect(git.commit('Reviewed')).rejects.toThrow(t('git.reviewStage'));
+    expect(upload).not.toHaveBeenCalled();
+    await expect(git.getDiff('file.ts', 'staged')).resolves.toEqual({ original: '', modified: 'staged elsewhere' });
   });
 
   it('uses explicit GitHub tombstones and never treats unlisted or unreadable blobs as deleted', async () => {
@@ -307,7 +423,7 @@ describe('GitController', () => {
     vi.spyOn(git.client, 'hasBranches').mockResolvedValue(true);
     const putFile = vi.spyOn(git.client, 'putFile');
     await git.load();
-    git.stageAll();
+    await git.stageAll();
     await expect(git.commit('Add file')).rejects.toMatchObject({ status: 404 });
     expect(putFile).not.toHaveBeenCalled();
   });

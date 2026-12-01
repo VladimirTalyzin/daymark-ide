@@ -3,12 +3,14 @@ import type { ProjectSource } from '../types';
 import { t } from '../i18n';
 import { GitHubClient, GitHubError, type GitHubBranch, type GitHubCommit, type GitHubComparison, type GitHubRepo, type GitHubUser, type GitHubTreeEntry } from './github';
 import {
-  loadPending, loadRemote, loadStaged, savePending, saveRemote, saveStaged,
+  clearLegacyStaged, loadLegacyStaged, loadPending, loadRemote, savePending, saveRemote,
   type PendingCommit, type RemoteConfig,
 } from './storage';
-import { gitBlobSha, parseRepoInput, shortSha } from './utils';
+import { readStaging, updateStaging, type StagedFile } from './staging';
+import { gitBlobSha, parseRepoInput, repoUrl, shortSha } from './utils';
 
-export type GitFileStatus = 'added' | 'modified' | 'deleted' | 'ignored';
+type GitChange = 'added' | 'modified' | 'deleted';
+export type GitFileStatus = GitChange | 'ignored';
 
 export interface GitFile {
   path: string;
@@ -19,6 +21,11 @@ export interface GitFile {
 export interface PendingComparison extends GitHubComparison {
   remoteSha: string;
   pendingSha: string;
+}
+
+function changeFrom(base: string | null | undefined, current: string | null): GitChange | null {
+  if ((base ?? null) === current) return null;
+  return current === null ? 'deleted' : base ? 'modified' : 'added';
 }
 
 function isNonFastForward(error: unknown): boolean {
@@ -85,14 +92,18 @@ export class GitController {
   headTreeSha: string | undefined;
   remoteTreeSha: string | undefined;
   files: GitFile[] = [];
+  stagedFiles: (GitFile & { status: GitChange })[] = [];
+  unstagedFiles: GitFile[] = [];
+  legacyStagedPaths: string[] = [];
   pending: PendingCommit[] = [];
   commits: GitHubCommit[] = [];
   user: GitHubUser | null = null;
   loaded = false;
   pushBlocked = false;
-  private staged = new Set<string>();
+  private staged = new Map<string, StagedFile>();
   private baseTrees = new Map<string, Map<string, string>>();
   private statusQueue: Promise<void> = Promise.resolve();
+  private refQueue: Promise<unknown> = Promise.resolve();
 
   constructor(
     readonly project: ProjectSource,
@@ -114,16 +125,12 @@ export class GitController {
     return this.pending.length;
   }
 
-  get stagedPaths(): string[] {
-    return [...this.staged];
-  }
-
   get stagedCount(): number {
-    return this.files.filter((file) => this.staged.has(file.path) && file.status !== 'ignored').length;
+    return this.stagedFiles.length;
   }
 
   get dirtyCount(): number {
-    return this.files.filter((file) => file.status !== 'ignored').length;
+    return new Set([...this.stagedFiles, ...this.unstagedFiles].map(({ path }) => path)).size;
   }
 
   get canPush(): boolean {
@@ -141,6 +148,13 @@ export class GitController {
     return Boolean(this.remote && this.token && this.stagedCount);
   }
 
+  pullRequestUrl(branch = this.branch): string | undefined {
+    const base = this.repo?.default_branch;
+    if (!this.remote || !base || branch === base || (branch === this.branch && !this.remoteHeadSha)) return;
+    const { owner, repo } = this.remote;
+    return `${repoUrl(owner, repo)}/compare/${encodeURIComponent(base)}...${encodeURIComponent(branch)}?expand=1`;
+  }
+
   getAccount(): GitHubUser | null {
     return this.user;
   }
@@ -152,6 +166,9 @@ export class GitController {
     this.baseTrees.clear();
     if (!this.remote) {
       this.files = [];
+      this.stagedFiles = [];
+      this.unstagedFiles = [];
+      this.legacyStagedPaths = [];
       this.pending = [];
       this.staged.clear();
       this.loaded = true;
@@ -162,7 +179,6 @@ export class GitController {
     this.remote = { ...this.remote, branch };
     saveRemote(this.project.id, this.remote);
     this.pending = loadPending(this.remote.owner, this.remote.repo, branch);
-    this.staged = new Set(loadStaged(this.remote.owner, this.remote.repo, branch));
     await this.fetchRemoteHead();
     if (this.pending.length) {
       const last = this.pending[this.pending.length - 1];
@@ -180,12 +196,15 @@ export class GitController {
   }
 
   async refresh(): Promise<void> {
-    if (!this.remote) return;
+    const remote = this.remote;
+    if (!remote) return;
+    const pending = loadPending(remote.owner, remote.repo, remote.branch);
+    if (pending.at(-1)?.sha !== this.pending.at(-1)?.sha) this.pushBlocked = false;
+    this.pending = pending;
     await this.fetchRemoteHead();
-    if (!this.pending.length) {
-      this.headSha = this.remoteHeadSha;
-      this.headTreeSha = this.remoteTreeSha;
-    }
+    const latest = this.pending.at(-1);
+    this.headSha = latest?.sha ?? this.remoteHeadSha;
+    this.headTreeSha = latest?.treeSha ?? this.remoteTreeSha;
     await this.refreshStatus();
   }
 
@@ -196,57 +215,65 @@ export class GitController {
   }
 
   private async updateStatus(): Promise<void> {
-    if (!this.remote) {
-      this.files = [];
-      return;
-    }
+    if (!this.remote) return;
     this.baseTrees.clear();
+    const { owner, repo, branch } = this.remote;
+    this.staged = await readStaging(this.remote);
+    this.legacyStagedPaths = loadLegacyStaged(owner, repo, branch).filter((path) => !this.staged.has(path));
     const matcher = await this.readIgnore();
     const base = await this.treeForBase(this.headTreeSha);
     const changed: GitFile[] = [];
-    const unavailable = new Set<string>();
+    const staged: typeof this.stagedFiles = [];
+    const unstaged: GitFile[] = [];
     const changedPaths = this.project.modifiedPaths?.();
     const removedPaths = this.project.removedPaths?.();
     const allPaths = new Set(this.project.files);
+    const ignored = (path: string) => path !== '.gitignore' && matcher?.ignores(path);
+    const record = (path: string, current: string | null) => {
+      const baseSha = base.get(path);
+      const snapshot = this.staged.get(path);
+      const working = changeFrom(baseSha, current);
+      const outsideStage = snapshot ? changeFrom(snapshot.sha, current) : working;
+      if (working) changed.push({ path, status: working, staged: Boolean(snapshot) });
+      if (outsideStage) unstaged.push({ path, status: outsideStage, staged: false });
+    };
 
     for (const path of allPaths) {
       const baseSha = base.get(path);
-      let status: GitFileStatus | null = null;
-      if (path !== '.gitignore' && matcher?.ignores(path)) {
-        status = 'ignored';
+      if (ignored(path)) {
+        changed.push({ path, status: 'ignored', staged: false });
       } else if (changedPaths && !changedPaths.has(path)) {
-        continue;
-      } else if (!baseSha) {
-        status = 'added';
+        if (this.staged.has(path)) record(path, baseSha ?? null);
+      } else if (!baseSha && !this.staged.has(path)) {
+        const file: GitFile = { path, status: 'added', staged: false };
+        changed.push(file);
+        unstaged.push(file);
       } else {
         try {
-          const content = await this.project.readFile(path);
-          const sha = await gitBlobSha(content);
-          status = sha === baseSha ? null : 'modified';
+          record(path, await gitBlobSha(await this.project.readFile(path)));
         } catch {
-          if (await this.isMissing(path).catch(() => false)) status = 'deleted';
-          else unavailable.add(path);
+          if (await this.isMissing(path).catch(() => false)) record(path, null);
         }
       }
-      if (status) changed.push({ path, status, staged: this.staged.has(path) && status !== 'ignored' });
     }
 
     // The visible tree excludes files, and a read can fail for reasons other than deletion.
-    const deletionCandidates = removedPaths ?? (this.project.fileExists ? base.keys() : []);
+    const deletionCandidates = removedPaths ?? (this.project.fileExists ? new Set([...base.keys(), ...this.staged.keys()]) : []);
     for (const path of deletionCandidates) {
-      if (!base.has(path) || allPaths.has(path) || (path !== '.gitignore' && matcher?.ignores(path))) continue;
-      try {
-        if (await this.isMissing(path)) changed.push({ path, status: 'deleted', staged: this.staged.has(path) });
-      } catch {
-        unavailable.add(path);
-      }
+      if (allPaths.has(path) || ignored(path)) continue;
+      if (await this.isMissing(path).catch(() => false)) record(path, null);
     }
 
-    changed.sort((a, b) => a.path.localeCompare(b.path));
-    this.files = changed;
-    const valid = new Set(changed.filter((file) => file.status !== 'ignored').map((file) => file.path));
-    this.staged = new Set([...this.staged].filter((path) => valid.has(path) || unavailable.has(path)));
-    this.saveStaged();
+    for (const [path, snapshot] of this.staged) {
+      if (ignored(path)) continue;
+      const status = changeFrom(base.get(path), snapshot.sha);
+      if (status) staged.push({ path, status, staged: true });
+    }
+
+    const byPath = (a: GitFile, b: GitFile) => a.path.localeCompare(b.path);
+    this.files = changed.sort(byPath);
+    this.stagedFiles = staged.sort(byPath);
+    this.unstagedFiles = unstaged.sort(byPath);
   }
 
   private async isMissing(path: string): Promise<boolean> {
@@ -303,54 +330,78 @@ export class GitController {
     return map;
   }
 
-  stage(path: string): void {
-    const file = this.files.find((item) => item.path === path);
-    if (!file || file.status === 'ignored') return;
-    this.staged.add(path);
-    file.staged = true;
-    this.saveStaged();
+  async stage(path: string): Promise<void> {
+    const file = this.unstagedFiles.find((item) => item.path === path);
+    if (file) await this.stageFiles([file]);
   }
 
-  unstage(path: string): void {
-    this.staged.delete(path);
-    const file = this.files.find((item) => item.path === path);
-    if (file) file.staged = false;
-    this.saveStaged();
+  async unstage(path: string): Promise<void> {
+    const remote = this.remote;
+    if (!remote) return;
+    await updateStaging(remote, (files) => { files.delete(path); });
+    clearLegacyStaged(remote, new Set([path]));
+    await this.refreshStatus();
   }
 
-  stageAll(): number {
-    let count = 0;
-    for (const file of this.files) {
-      if (file.status === 'ignored' || this.staged.has(file.path)) continue;
-      this.staged.add(file.path);
-      file.staged = true;
-      count++;
+  async stageAll(): Promise<number> {
+    const pending = this.unstagedFiles;
+    await this.stageFiles(pending);
+    return pending.length;
+  }
+
+  private async stageFiles(changes: GitFile[]): Promise<void> {
+    const remote = this.remote;
+    if (!remote || !changes.length) return;
+    const snapshots: StagedFile[] = [];
+    for (const { path, status } of changes) {
+      if (status === 'deleted' && !(await this.isMissing(path))) throw new Error(t('git.fileChanged', { path }));
+      const content = status === 'deleted' ? null : await this.project.readFile(path);
+      snapshots.push({ path, content, sha: content === null ? null : await gitBlobSha(content), id: crypto.randomUUID() });
     }
-    this.saveStaged();
-    return count;
+    const head = await this.treeForBase(this.headTreeSha);
+    await updateStaging(remote, (files) => {
+      for (const snapshot of snapshots) {
+        if (changeFrom(head.get(snapshot.path), snapshot.sha)) files.set(snapshot.path, snapshot);
+        else files.delete(snapshot.path);
+      }
+    });
+    clearLegacyStaged(remote, new Set(snapshots.map(({ path }) => path)));
+    await this.refreshStatus();
   }
 
-  unstageAll(): number {
-    const count = this.staged.size;
-    this.staged.clear();
-    for (const file of this.files) file.staged = false;
-    this.saveStaged();
-    return count;
+  async unstageAll(): Promise<void> {
+    const remote = this.remote;
+    if (!remote) return;
+    await updateStaging(remote, (files) => { files.clear(); });
+    clearLegacyStaged(remote);
+    await this.refreshStatus();
+  }
+
+  dismissLegacyStage(): void {
+    if (!this.remote) return;
+    clearLegacyStaged(this.remote);
+    this.legacyStagedPaths = [];
   }
 
   async applyIgnore(): Promise<number> {
+    const remote = this.remote;
+    if (!remote) return 0;
     const matcher = await this.readIgnore();
     if (!matcher) return 0;
-    let count = 0;
-    for (const path of [...this.staged]) {
-      if (path !== '.gitignore' && matcher.ignores(path)) {
-        this.staged.delete(path);
-        count++;
+    const removed = new Set<string>();
+    await updateStaging(remote, (files) => {
+      for (const path of files.keys()) {
+        if (path === '.gitignore' || !matcher.ignores(path)) continue;
+        files.delete(path);
+        removed.add(path);
       }
+    });
+    for (const path of this.legacyStagedPaths) {
+      if (path !== '.gitignore' && matcher.ignores(path)) removed.add(path);
     }
-    this.saveStaged();
+    clearLegacyStaged(remote, removed);
     await this.refreshStatus();
-    return count;
+    return removed.size;
   }
 
   async createGitignore(template: keyof typeof GITIGNORE_TEMPLATES): Promise<boolean> {
@@ -358,7 +409,7 @@ export class GitController {
     if (!this.project.createFile) throw new Error(t('git.error.createFile'));
     await this.project.createFile('.gitignore', GITIGNORE_TEMPLATES[template]);
     await this.refreshStatus();
-    this.stage('.gitignore');
+    await this.stage('.gitignore');
     return true;
   }
 
@@ -377,25 +428,38 @@ export class GitController {
       }
     }
     await this.refreshStatus();
-    this.stage('.gitignore');
+    await this.stage('.gitignore');
   }
 
-  async getDiff(path: string, base: 'head' | 'remote' | string): Promise<{ original: string; modified: string }> {
+  hasStagedDiff(path: string): boolean {
+    return this.stagedFiles.some((file) => file.path === path);
+  }
+
+  async getDiff(path: string, base: string): Promise<{ original: string; modified: string }> {
     if (!this.remote) throw new Error(t('git.noRemoteCommit'));
-    let working = '';
+    const snapshot = this.staged.get(path);
+    if ((base === 'staged' || base === 'working-staged') && !snapshot) throw new Error(t('git.stageToCommit'));
+    if (base === 'working-staged') {
+      return { original: snapshot!.content ?? '', modified: await this.readWorkingText(path) };
+    }
+    const tree = await this.treeForBase(
+      base === 'head' || base === 'staged' ? this.headTreeSha : base === 'remote' ? this.remoteTreeSha : base,
+    );
+    const sha = tree.get(path);
+    const original = sha ? await this.client.getBlobText(this.remote.owner, this.remote.repo, sha) : '';
+    const modified = base === 'staged' ? snapshot!.content ?? '' : await this.readWorkingText(path);
+    return { original, modified };
+  }
+
+  private async readWorkingText(path: string): Promise<string> {
     if (this.project.files.includes(path)) {
       try {
-        working = await this.project.readFile(path);
+        return await this.project.readFile(path);
       } catch (error) {
         if (!(await this.isMissing(path))) throw error;
       }
     }
-    const tree = await this.treeForBase(
-      base === 'head' ? this.headTreeSha : base === 'remote' ? this.remoteTreeSha : base,
-    );
-    const sha = tree.get(path);
-    const original = sha ? await this.client.getBlobText(this.remote.owner, this.remote.repo, sha) : '';
-    return { original, modified: working };
+    return '';
   }
 
   async loadCommits(): Promise<GitHubCommit[]> {
@@ -424,6 +488,10 @@ export class GitController {
   }
 
   async fetchAndComparePending(): Promise<PendingComparison | null> {
+    return this.withRefLock(() => this.comparePending());
+  }
+
+  private async comparePending(): Promise<PendingComparison | null> {
     await this.refresh();
     const pendingSha = this.pending.at(-1)?.sha;
     const remoteSha = this.remoteHeadSha;
@@ -433,8 +501,8 @@ export class GitController {
       const bootstrapSha = this.pending[0].bootstrapSha;
       this.pushBlocked = comparison.status === 'diverged' && remoteSha !== bootstrapSha;
       if (comparison.status === 'behind' || comparison.status === 'identical') {
+        this.savePending([]);
         this.pending = [];
-        this.savePending();
         this.headSha = remoteSha;
         this.headTreeSha = this.remoteTreeSha;
         await this.refreshStatus();
@@ -463,10 +531,18 @@ export class GitController {
   }
 
   async commit(message: string): Promise<PendingCommit> {
-    if (!this.remote) throw new Error(t('git.noRemoteCommit'));
-    if (!this.token) throw new Error(t('git.connectToCommit'));
     const text = message.trim();
     if (!text) throw new Error(t('git.messageRequired'));
+    return this.withRefLock((remote) => this.commitStaged(remote, text));
+  }
+
+  private async commitStaged(remote: RemoteConfig, text: string): Promise<PendingCommit> {
+    const reviewed = new Set(this.stagedFiles.map(({ path }) => this.staged.get(path)?.id));
+    await this.refreshStatus();
+    if (this.stagedFiles.length !== reviewed.size
+      || this.stagedFiles.some(({ path }) => !reviewed.has(this.staged.get(path)?.id))) {
+      throw new Error(t('git.reviewStage'));
+    }
     if (!this.stagedCount) throw new Error(t('git.stageToCommit'));
 
     // Git Data endpoints return 409 on a repository that has never had a commit.
@@ -486,7 +562,7 @@ export class GitController {
       }
     }
 
-    const stagedFiles = this.files.filter((file) => this.staged.has(file.path) && file.status !== 'ignored');
+    const stagedFiles = this.stagedFiles.map(({ path, status }) => ({ ...this.staged.get(path)!, status }));
     if (!stagedFiles.length) throw new Error(t('git.stageToCommit'));
 
     const user = this.user ?? await this.client.getUser();
@@ -500,24 +576,22 @@ export class GitController {
     for (let index = 0; index < stagedFiles.length; index++) {
       const file = stagedFiles[index];
       this.onProgress?.(t('git.progress.upload', { done: index + 1, total: stagedFiles.length, path: file.path }));
-      if (file.status === 'deleted') {
-        if (!(await this.isMissing(file.path))) throw new Error(t('git.fileChanged', { path: file.path }));
+      if (file.content === null) {
         entries.push({ path: file.path, mode: '100644', type: 'blob', sha: null });
         continue;
       }
-      const content = await this.project.readFile(file.path);
-      const blobSha = await this.client.createBlob(this.remote.owner, this.remote.repo, content);
+      const blobSha = await this.client.createBlob(remote.owner, remote.repo, file.content);
       entries.push({ path: file.path, mode: '100644', type: 'blob', sha: blobSha });
     }
     this.onProgress?.(t('git.progress.tree'));
     const treeSha = await this.client.createTree(
-      this.remote.owner,
-      this.remote.repo,
+      remote.owner,
+      remote.repo,
       entries,
       rootCommit ? undefined : this.headTreeSha,
     );
     this.onProgress?.(t('git.progress.commit'));
-    const commit = await this.client.createCommit(this.remote.owner, this.remote.repo, {
+    const commit = await this.client.createCommit(remote.owner, remote.repo, {
       message: text,
       tree: treeSha,
       parents: rootCommit || !this.headSha ? [] : [this.headSha],
@@ -529,33 +603,40 @@ export class GitController {
       parent: rootCommit ? undefined : this.headSha,
       message: text,
       createdAt: Date.now(),
-      files: stagedFiles.map((file) => ({ path: file.path, status: file.status === 'ignored' ? 'modified' : file.status })),
+      files: stagedFiles.map(({ path, status }) => ({ path, status })),
       ...(rootCommit ? { force: true, bootstrapSha: this.remoteHeadSha } : {}),
     };
-    this.pending = [...this.pending, pending];
+    const next = [...this.pending, pending];
+    savePending(remote.owner, remote.repo, remote.branch, next);
+    this.pending = next;
     this.headSha = commit.sha;
     this.headTreeSha = treeSha;
-    for (const file of stagedFiles) this.staged.delete(file.path);
-    this.savePending();
+    await updateStaging(remote, (files) => {
+      for (const { path, id } of stagedFiles) {
+        if (files.get(path)?.id === id) files.delete(path);
+      }
+    });
     this.baseTrees.clear();
     await this.refreshStatus();
     return pending;
   }
 
   async push(): Promise<PendingCommit> {
-    if (!this.remote) throw new Error(t('git.noRemoteCommit'));
-    if (!this.token) throw new Error(t('git.connectToCommit'));
+    return this.withRefLock((remote) => this.pushPending(remote));
+  }
+
+  private async pushPending(remote: RemoteConfig): Promise<PendingCommit> {
     const latest = this.pending[this.pending.length - 1];
     if (!latest) throw new Error(t('git.nothingToPush'));
     if (this.pushBlocked) throw new Error(t('git.error.conflict'));
-    this.onProgress?.(t('git.progress.push', { repo: `${this.remote.owner}/${this.remote.repo}` }));
+    this.onProgress?.(t('git.progress.push', { repo: `${remote.owner}/${remote.repo}` }));
     try {
       if (this.pending[0].force) {
         await this.pushInitialChain(latest, this.pending[0].bootstrapSha);
       } else if (this.remoteHeadSha) {
-        await this.client.updateRef(this.remote.owner, this.remote.repo, this.remote.branch, latest.sha);
+        await this.client.updateRef(remote.owner, remote.repo, remote.branch, latest.sha);
       } else {
-        await this.client.createRef(this.remote.owner, this.remote.repo, this.remote.branch, latest.sha);
+        await this.client.createRef(remote.owner, remote.repo, remote.branch, latest.sha);
       }
     } catch (error) {
       if (isNonFastForward(error)) {
@@ -570,8 +651,8 @@ export class GitController {
     this.remoteTreeSha = latest.treeSha;
     this.headSha = latest.sha;
     this.headTreeSha = latest.treeSha;
+    savePending(remote.owner, remote.repo, remote.branch, []);
     this.pending = [];
-    this.savePending();
     this.baseTrees.clear();
     await this.refreshStatus();
     return latest;
@@ -650,7 +731,6 @@ export class GitController {
     }
     this.headSha = this.remoteHeadSha;
     this.headTreeSha = this.remoteTreeSha;
-    await this.refreshStatus();
   }
 
   async connectRemote(input: string, branch?: string): Promise<void> {
@@ -681,7 +761,7 @@ export class GitController {
     saveRemote(this.project.id, this.remote);
     this.onProgress?.(t('git.progress.prepare'));
     await this.load();
-    this.stageAll();
+    await this.stageAll();
     if (this.stagedCount) {
       await this.commit(input.message || 'Initial commit');
       await this.push();
@@ -689,14 +769,31 @@ export class GitController {
     return { ...this.remote };
   }
 
-  private savePending(): void {
+  private savePending(pending = this.pending): void {
     if (!this.remote) return;
-    savePending(this.remote.owner, this.remote.repo, this.remote.branch, this.pending);
+    savePending(this.remote.owner, this.remote.repo, this.remote.branch, pending);
   }
 
-  private saveStaged(): void {
-    if (!this.remote) return;
-    saveStaged(this.remote.owner, this.remote.repo, this.remote.branch, this.staged);
+  private async withRefLock<T>(task: (remote: RemoteConfig) => Promise<T>): Promise<T> {
+    const remote = this.remote;
+    if (!remote) throw new Error(t('git.noRemoteCommit'));
+    if (!this.token) throw new Error(t('git.connectToCommit'));
+    const { owner, repo, branch } = remote;
+    const run = async () => {
+      if (remote !== this.remote) throw new Error(t('git.reviewStage'));
+      const pending = loadPending(owner, repo, branch);
+      if (pending.at(-1)?.sha !== this.pending.at(-1)?.sha) {
+        await this.refresh();
+        throw new Error(t('git.reviewStage'));
+      }
+      return task(remote);
+    };
+    if (typeof navigator !== 'undefined' && navigator.locks) {
+      return navigator.locks.request(`daymark.git.ref.${owner.toLowerCase()}/${repo.toLowerCase()}@${branch}`, run);
+    }
+    const result = this.refQueue.then(run);
+    this.refQueue = result.catch(() => undefined);
+    return result;
   }
 
   summary(): string {

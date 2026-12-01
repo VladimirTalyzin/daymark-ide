@@ -1,6 +1,6 @@
 import { basicSetup } from 'codemirror';
 import type { Extension } from '@codemirror/state';
-import { Compartment, EditorState } from '@codemirror/state';
+import { Annotation, Compartment, EditorState, Transaction } from '@codemirror/state';
 import { EditorView, type ViewUpdate } from '@codemirror/view';
 import { ensureSyntaxTree, HighlightStyle, indentUnit, syntaxHighlighting } from '@codemirror/language';
 import { forEachDiagnostic, linter, setDiagnosticsEffect, type Diagnostic } from '@codemirror/lint';
@@ -92,6 +92,7 @@ const daymarkHighlight = HighlightStyle.define([
 
 const phrasesCompartment = new Compartment();
 const diagnosticsCompartment = new Compartment();
+const fromDisk = Annotation.define<boolean>();
 
 const baseExtensions: Extension[] = [
   basicSetup,
@@ -149,7 +150,7 @@ async function languageExtension(path: string): Promise<Extension | null> {
 }
 
 export async function diffExtensions(path: string): Promise<Extension[]> {
-  const language = await languageExtension(path);
+  const language = await languageExtension(path).catch(() => undefined);
   const extensions: Extension[] = [
     ...baseExtensions,
     EditorState.readOnly.of(true),
@@ -211,7 +212,7 @@ export class EditorHost {
   private handleUpdate(update: ViewUpdate): void {
     const tab = this.shown;
     if (!tab) return;
-    if (update.docChanged) {
+    if (update.docChanged && !update.transactions.every((transaction) => transaction.annotation(fromDisk))) {
       this.callbacks.onDirty(tab);
     }
     this.callbacks.onState(tab, update.state, this.view.scrollDOM.scrollTop);
@@ -254,7 +255,7 @@ export class EditorHost {
     }
 
     try {
-      const [content, language] = await Promise.all([read(), languageExtension(tab.path)]);
+      const [content, language] = await Promise.all([read(), languageExtension(tab.path).catch(() => undefined)]);
       if (token !== this.loadToken) return;
       const extensions: Extension[] = [
         ...this.extensions(),
@@ -307,6 +308,21 @@ export class EditorHost {
 
   getValue(): string {
     return this.view.state.doc.toString();
+  }
+
+  replaceFromDisk(tab: Tab, value: string): void {
+    const visible = this.isShowing(tab);
+    const state = visible ? this.view.state : tab.state;
+    if (!state) return;
+    const content = state.toText(value);
+    if (state.doc.eq(content)) return;
+    const updated = state.update({
+      changes: { from: 0, to: state.doc.length, insert: content },
+      selection: { anchor: Math.min(state.selection.main.head, content.length) },
+      annotations: [fromDisk.of(true), Transaction.addToHistory.of(false)],
+    });
+    if (visible) this.view.dispatch(updated);
+    else tab.state = updated.state;
   }
 
   focus(): void {

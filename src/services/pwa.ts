@@ -60,20 +60,24 @@ export class PwaController {
     try {
       const base = new URL(import.meta.env.BASE_URL, document.baseURI);
       const registration = await navigator.serviceWorker.register(new URL('sw.js', base));
-      if (registration.waiting) {
-        this.waiting = registration.waiting;
+      const announce = (worker: ServiceWorker) => {
+        if (this.waiting === worker) return;
+        this.waiting = worker;
         this.callbacks.onUpdateAvailable();
-      }
-      registration.addEventListener('updatefound', () => {
-        const installing = registration.installing;
+      };
+      const watchInstall = (installing: ServiceWorker | null) => {
         if (!installing) return;
-        installing.addEventListener('statechange', () => {
+        const check = () => {
           if (installing.state === 'installed' && navigator.serviceWorker.controller) {
-            this.waiting = installing;
-            this.callbacks.onUpdateAvailable();
+            announce(installing);
           }
-        });
-      });
+        };
+        installing.addEventListener('statechange', check);
+        check();
+      };
+      registration.addEventListener('updatefound', () => watchInstall(registration.installing));
+      watchInstall(registration.installing);
+      if (registration.waiting) announce(registration.waiting);
       navigator.serviceWorker.addEventListener('controllerchange', () => {
         if (this.reloading) window.location.reload();
       });

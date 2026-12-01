@@ -57,6 +57,86 @@ describe('createLocalProject', () => {
   });
 });
 
+function selectWritableFolder(initial: string | null) {
+  let content = initial;
+  const afterWrite = vi.fn<() => void>();
+  const closed = vi.fn();
+  const aborted = vi.fn();
+  const handle = {
+    ...file('notes.txt'),
+    getFile: async () => {
+      if (content === null) throw new DOMException('Missing file', 'NotFoundError');
+      return new File([content], 'notes.txt');
+    },
+    createWritable: async () => {
+      let pending: string;
+      return {
+        async write(value: string) { pending = value; afterWrite(); },
+        async close() { content = pending; closed(); },
+        async abort() { aborted(); },
+      };
+    },
+  };
+  const root = {
+    ...directory('Writable', []),
+    async *values() { if (content !== null) yield handle; },
+    async getFileHandle(name: string, options?: { create?: boolean }) {
+      if (name !== handle.name || (content === null && !options?.create)) throw new DOMException('Missing file', 'NotFoundError');
+      if (content === null) content = '';
+      return handle;
+    },
+  };
+  selectFolder(root);
+  return { read: () => content, change: (text: string | null) => { content = text; }, afterWrite, closed, aborted };
+}
+
+describe('guarded local file saves', () => {
+  it('preserves external edits until the particular disk version has been reviewed', async () => {
+    const disk = selectWritableFolder('original');
+    const project = await createLocalProject();
+    const baseline = await project.readLocalFile!('notes.txt');
+    disk.change('external');
+    expect(await project.readFile('notes.txt')).toBe('external');
+    const theirs = await project.readLocalFile!('notes.txt');
+    expect(await project.saveLocalFile!('notes.txt', 'mine', baseline.revision)).toEqual({ saved: false, disk: theirs });
+    expect(await project.saveLocalFile!('notes.txt', 'legacy draft', undefined)).toEqual({ saved: false, disk: theirs });
+    expect(disk.closed).not.toHaveBeenCalled();
+    expect(disk.read()).toBe('external');
+
+    const result = await project.saveLocalFile!('notes.txt', 'mine', theirs.revision);
+    expect(result).toEqual({ saved: true, revision: (await project.readLocalFile!('notes.txt')).revision });
+    expect(disk.read()).toBe('mine');
+  });
+
+  it('aborts the temporary write if the disk changes while the save is in progress', async () => {
+    const disk = selectWritableFolder('original\r\n');
+    const project = await createLocalProject();
+    const baseline = await project.readLocalFile!('notes.txt');
+    disk.afterWrite.mockImplementationOnce(() => disk.change('original\n'));
+    const result = await project.saveLocalFile!('notes.txt', 'mine', baseline.revision);
+    expect(result).toEqual({ saved: false, disk: await project.readLocalFile!('notes.txt') });
+    expect(disk.aborted).toHaveBeenCalledOnce();
+    expect(disk.closed).not.toHaveBeenCalled();
+    expect(disk.read()).toBe('original\n');
+  });
+
+  it('requires explicit restoration of a removed path and serializes concurrent saves', async () => {
+    const disk = selectWritableFolder('original');
+    const project = await createLocalProject();
+    const baseline = await project.readLocalFile!('notes.txt');
+    disk.change(null);
+    await project.refresh!();
+    expect(await project.saveLocalFile!('notes.txt', 'mine', baseline.revision)).toEqual({ saved: false, disk: { text: null, revision: null } });
+    const results = await Promise.all([
+      project.saveLocalFile!('notes.txt', 'restore', null),
+      project.saveLocalFile!('notes.txt', 'second', null),
+    ]);
+    expect(results.map((result) => result.saved)).toEqual([true, false]);
+    expect(disk.read()).toBe('restore');
+    expect(project.files).toContain('notes.txt');
+  });
+});
+
 const repoUrl = 'https://api.github.com/repos/test/repo';
 
 function repoInfo(defaultBranch = 'main'): Response {

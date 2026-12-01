@@ -41,11 +41,19 @@ export interface ProjectDirectoryHandle {
   getDirectoryHandle(name: string): Promise<ProjectDirectoryHandle>;
 }
 
+export type LocalFileSnapshot = { revision: string; text: string } | { revision: null; text: null };
+
+export type LocalFileSave = { saved: true; revision: string } | { saved: false; disk: LocalFileSnapshot };
+
 export interface ProjectSource extends ProjectMeta {
   tree: FileNode;
   files: string[];
   readFile(path: string, signal?: AbortSignal): Promise<string>;
+  /** Returns cached or working-copy text without reading it over the network. */
+  readAvailableFile?(path: string): string | undefined;
   writeFile?(path: string, content: string): Promise<void>;
+  readLocalFile?(path: string): Promise<LocalFileSnapshot>;
+  saveLocalFile?(path: string, content: string, expectedRevision: string | null | undefined): Promise<LocalFileSave>;
   createFile?(path: string, content: string): Promise<void>;
   renameFile?(from: string, to: string): Promise<void>;
   refresh?(): Promise<void>;
@@ -71,6 +79,7 @@ export interface Tab {
   lastActive: number;
   state?: EditorState;
   scrollTop: number;
+  localRevision?: string;
 }
 
 export interface Capability {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { checkTypeScriptProject } from './project-typescript-engine';
+import { checkTypeScriptProject, findTypeScriptDefinitions } from './project-typescript-engine';
 
 describe('browser TypeScript compiler', { timeout: 20_000 }, () => {
   it('checks inferred projects with standard libraries and distinguishes syntax errors', () => {
@@ -88,5 +88,43 @@ describe('browser TypeScript compiler', { timeout: 20_000 }, () => {
       expect.objectContaining({ path: 'other/tsconfig.json', code: 6046 }),
     ]));
     expect(diagnostics).toHaveLength(2);
+  });
+});
+
+describe('browser TypeScript definitions', { timeout: 20_000 }, () => {
+  it('resolves an aliased import against the latest project snapshot', () => {
+    const source = 'import { answer as value } from "@src/answer";\nvalue.toFixed();';
+    const files = [
+      ['tsconfig.json', '{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler","paths":{"@src/*":["./src/*"]}}}'],
+      ['src/main.ts', source],
+      ['src/answer.ts', '\n\nexport const answer = 42;'],
+    ] as const;
+
+    expect(findTypeScriptDefinitions(files, 'src/main.ts', source.lastIndexOf('value') + 1)).toEqual([
+      { path: 'src/answer.ts', line: 3, column: 14 },
+    ]);
+  });
+
+  it('follows a solution config to the referenced project that owns the file', () => {
+    const source = 'import { answer } from "@library";\nanswer.toFixed();';
+    expect(findTypeScriptDefinitions([
+      ['tsconfig.json', '{"files":[],"references":[{"path":"./packages/app/tsconfig.app.json"}]}'],
+      ['packages/app/tsconfig.app.json', '{"compilerOptions":{"paths":{"@library":["../library/index.ts"]}},"include":["index.ts"],"references":[{"path":"../library"}]}'],
+      ['packages/app/index.ts', source],
+      ['packages/library/tsconfig.json', '{"compilerOptions":{"composite":true},"include":["index.ts"]}'],
+      ['packages/library/index.ts', 'export const answer = 42;'],
+    ], 'packages/app/index.ts', source.lastIndexOf('answer'))).toEqual([
+      { path: 'packages/library/index.ts', line: 1, column: 14 },
+    ]);
+  });
+
+  it('resolves a same-file symbol and omits unavailable or current locations', () => {
+    const source = 'const label = 42;\nlabel.toFixed();\nMath.PI;';
+    const files = [['main.ts', source]] as const;
+    expect(findTypeScriptDefinitions(files, 'main.ts', source.lastIndexOf('label'))).toEqual([
+      { path: 'main.ts', line: 1, column: 7 },
+    ]);
+    expect(findTypeScriptDefinitions(files, 'main.ts', source.indexOf('label') + 1)).toEqual([]);
+    expect(findTypeScriptDefinitions(files, 'main.ts', source.indexOf('Math'))).toEqual([]);
   });
 });

@@ -61,7 +61,7 @@ Daymark IDE создаётся, чтобы у всех была быстрая �
 
 ## Status: v0.1
 
-The browser core opens as a PWA, edits local folders and GitHub repositories, formats code, and runs Python. The optional local agent adds project search, tests and diagnostics. Daymark ships in English, Russian and Simplified Chinese.
+The browser core opens as a PWA, edits and searches local folders and GitHub working copies, formats code, and runs Python. The optional local agent adds on-disk search, tests and diagnostics. Daymark ships in English, Russian and Simplified Chinese.
 
 ### What works
 
@@ -71,19 +71,21 @@ The browser core opens as a PWA, edits local folders and GitHub repositories, fo
 - **Active project tree** with filtering, create and rename actions, and a refresh that reads the selected local folder again.
 - **Tabs.** Single click opens a preview (italic), double click opens a permanent tab. Pin protects a tab from auto-closing. When space runs out, the oldest unpinned tabs close automatically; dirty tabs are never closed silently.
 - **Editor.** Syntax highlighting for JS/TS, HTML, CSS, Python, PHP, JSON, Markdown, YAML; CodeMirror search and completion; `Ctrl/Cmd+S`; autosave for demo, local and GitHub working copies. Pending edits are saved before switching projects or applying an app update. If a write fails, Daymark can keep a recoverable browser draft.
+- **Local file changes.** Returning to Daymark or refreshing the project reloads open files with no pending edits. If the file on disk differs from the version you started editing, Daymark keeps a browser draft. Use **Compare versions** on the tab to see the diff and choose a version. If the file was removed, you can restore the editor version.
 - **Prettier.** `Ctrl/Cmd+Shift+F` for JS/TS, HTML, CSS, JSON, Markdown, YAML. Plugins load lazily in a separate chunk.
 - **GitHub read/write.** Tree through the Git Trees API, files through Blobs, editable GitHub working copies, commit and push through the Git Data API.
 - **Capability Center** (`Alt+4`). Cards follow the active file, then project markers such as `composer.json`, `pyproject.toml` and `tsconfig.json`. Enable syntax checks, Ruff or Mago browser analysis, browser Python or the local agent when needed.
 
 ![Capability Center](docs/screenshot-capabilities.png)
 
-- **Git panel** (`Alt+3`): per-project remote and branch, a Git-status tree with staging, `.gitignore`, commit composer, push split-button, history and diffs. Commit and Push are separate operations; pending commits survive reloads.
+- **Git panel** (`Alt+3`): per-project remote and branch, a Git-status tree with staging, `.gitignore`, commit composer, push split-button, history and diffs. Stage captures the saved version of a file and keeps it independently of later edits. Staged snapshots and pending commits survive reloads.
 - **GitHub branches.** Create or switch branches from the Git panel. Working copies and pending commits are stored by branch. If Push is rejected after the remote branch advances, fetch and compare the histories or publish your pending commits to a new branch.
 - **Publish to GitHub.** Create an empty repository, add the initial commit and push without leaving the editor. Connect an existing repository the same way.
 - **Diff in the main area.** Click a changed file to compare the working copy with local `HEAD`, `origin/<branch>`, or any commit from the picker.
 
 - **Python in the browser.** Open a `.py` file and choose **Run** (`Alt+8`) → **Current file** to run the editor's current text as a standalone script. Output goes to the console and **Stop Python** resets the worker. Pyodide loads from a CDN on demand.
-- **Optional local agent.** Search the contents of a local project (`Alt+2`) and run its tests, Ruff or PHPStan (`Alt+8`). View output as it arrives, cancel the command, and click results in **Problems** (`Alt+7`) to open the file. [Agent setup](docs/agent.md)
+- **Project search** (`Alt+2` → **Contents**). Search demo and local files with unsaved edits included. GitHub search covers files loaded in the current project and the browser working copy. Select a match to jump to its line.
+- **Optional local agent.** Search saved files with **On disk (agent)** (`Alt+2`) and run tests, Ruff or PHPStan (`Alt+8`). View output as it arrives, cancel the command, and click results in **Problems** (`Alt+7`) to open the file. [Agent setup](docs/agent.md)
 - **Command palette** (`Ctrl/Cmd+K`): commands, project files, quick actions.
 - **PWA.** Manifest, service worker, shell cache, offline mode, install button, update notice.
 - **Panels pinned to the edges.** Every extra window opens and closes from a fixed icon on the left, right or bottom edge. Panels take no space until opened.
@@ -93,7 +95,7 @@ The browser core opens as a PWA, edits local folders and GitHub repositories, fo
 ### Not there yet
 
 - Language servers, debugging, interactive terminal, SFTP and a remote agent.
-- Merge/rebase with conflict resolution, pull requests and org repository creation.
+- Merge/rebase with conflict resolution, pull request review in Daymark and org repository creation.
 - OAuth browser sign-in. v0.1 uses a personal access token; OAuth needs a small token-exchange service.
 - PHP and Jupyter runtimes in the browser.
 - Tauri shell and one-click sidecar.
@@ -127,9 +129,13 @@ Enable **Ruff WASM (Python)** or **Mago WASM (PHP)** in **Capabilities** (`Alt+4
 
 The check uses current text from open editors, including unsaved edits. For a local project, Daymark can read type declarations and package metadata from accessible `node_modules` folders inside the selected folder. For a GitHub project, dependency types come from the repository and its Daymark working copy. Packages that ship JavaScript alone may be reported as unresolved.
 
+In a TypeScript file, place the cursor on a symbol and choose **Go to TypeScript definition** in the command palette. Daymark resolves imports and aliases using the project configuration and the latest text from open tabs. Use **Go back from definition** to return to the original cursor position. Navigation loads the compiler on demand and works with project diagnostics turned off.
+
 Откройте «Возможности» (`Alt+4`) и включите проверку нужного языка. Редактор подчеркнёт синтаксические ошибки в текущем файле. Нажмите на счётчик ошибок в правом верхнем углу редактора, чтобы открыть панель «Проблемы» (`Alt+7`). Чтобы перейти к ошибке, выберите её в списке или нажмите на красную отметку на полосе прокрутки редактора. Для перехода к следующей ошибке нажмите `F2`, к предыдущей — `Shift+F2`. В macOS также работают `Control+Command+↓` и `Control+Command+↑`. Проверка JavaScript и TypeScript использует парсер редактора, PHP и Python загружают отдельные инструменты. Если инструмент нужен при каждом запуске, отметьте «Загружать при запуске» на его карточке.
 
 «Типы TypeScript (tsc)» по умолчанию выключены. На карточке можно включить «Загружать при запуске». Компилятор и стандартные объявления типов загружаются в отдельный воркер. Компилятор учитывает `tsconfig.json` и ссылки на другие проекты, при отсутствии конфигурации использует стандартные настройки и работает в режиме `noEmit`. Панель «Проблемы» группирует диагностику проекта по файлам. `F2` и `Shift+F2` перемещают между ошибками текущего файла.
+
+Поставьте курсор на имя в файле TypeScript и выберите в палитре команд «Перейти к определению в TypeScript». Daymark учитывает настройки импортов из `tsconfig.json` и несохранённый текст открытых вкладок. Команда «Вернуться после перехода к определению» возвращает курсор на исходное место. Для навигации компилятор загружается по запросу, даже если диагностика выключена.
 
 Проверка учитывает несохранённые правки в открытых файлах. В локальном проекте Daymark читает объявления типов и метаданные из доступных каталогов `node_modules` внутри выбранной папки. Для проекта GitHub объявления типов берутся из репозитория и его рабочей копии в Daymark. Для зависимостей, содержащих только JavaScript, компилятор может сообщить об ошибке разрешения модуля.
 
@@ -152,6 +158,8 @@ The check uses current text from open editors, including unsaved edits. For a lo
 | Problems | `Alt + 7` |
 | Next error | `F2`, or `Control + Command + ↓` on macOS |
 | Previous error | `Shift + F2`, or `Control + Command + ↑` on macOS |
+| Go to TypeScript definition | `Ctrl/Cmd + Shift + .`, or `F12` |
+| Go back from definition | `Ctrl/Cmd + Shift + ,` |
 | Run | `Alt + 8` |
 | Outline | `Alt + 0` |
 | About | `Alt + 9` |
@@ -162,9 +170,10 @@ Open the Git panel with `Alt+3`.
 
 1. **Connect GitHub.** Click the account bubble and paste a classic PAT, or use **Create a token on GitHub**. The token is validated with `/user` and stored on this device so the next session starts signed in.
 2. **Set the remote.** For an existing project use the repo chip → **Connect existing**, or **Publish to GitHub** to create an empty repository. The remote is a project parameter: the current URL and branch are always visible in the panel.
-3. **Review changes.** The Git-status tree groups staged, unstaged and ignored files. Click a file to open a diff in the main area; switch the comparison base to `HEAD`, `origin/<branch>` or any commit. Checkboxes stage one file; **Stage all** stages the rest. The `.gitignore` menu creates a template, opens it, or applies its rules to the current staging set.
+3. **Review changes.** Click a staged file to compare it with `HEAD`. If you edit it again, it also appears under unstaged changes with a diff against the staged snapshot. Other views compare the working copy with `HEAD`, `origin/<branch>` or a selected commit. Checkboxes and **Stage all** capture the selected versions. If you upgraded with files staged in an older version of Daymark, review and stage them again to record their contents.
 4. **Commit.** Type a message and press **Commit** (or `Ctrl/Cmd+Enter`). Commit creates `blob → tree → commit` objects on GitHub **without moving the branch**, so it is safe to create several commits and push later. Pending commits are stored in local browser metadata and survive a reload.
 5. **Push.** When commits are pending, the split **Push** button becomes primary. Its chevron lists the commits waiting to be published; pushing moves `origin/<branch>` to the latest one. If the remote moved in the meantime, the push is rejected instead of force-updated. A repository with no commits is bootstrapped first through the Contents API; Daymark then replaces the temporary `.gitkeep` commit with the real root commit using one force update. The temporary commit is not left in the branch history.
+6. **Open a pull request.** After pushing a feature branch, choose **Open Pull Request** to open its comparison against the default branch on GitHub.
 
 ![Git panel with a pending commit](docs/screenshot-git.png)
 
@@ -222,16 +231,17 @@ CJK fallbacks are deliberately placed after the system UI fonts, so Cyrillic and
 
 ## Performance budget
 
-- JS core: ~224 KB gzip (main chunk). CSS: ~12 KB gzip.
-- Prettier and language packs are separate lazy chunks, never on the first screen.
+- The main JavaScript chunk is about 234 KB gzip. CSS is about 12 KB gzip.
+- Prettier, language packs and optional analyzers are separate chunks. The editor loads syntax highlighting for the open file as needed.
 - Measure startup from navigation to the first editable file in the production preview. A cold launch without autoload should make no requests for optional tools.
 - Optional tools load after a user action or after the first paint when autoload is enabled.
+- To smoke-test offline editing, wait for the service worker to install in the production preview. Open a local folder and use **Go to TypeScript definition** once online. Disconnect, reload the app, search local contents, follow an imported definition and check that Daymark detects an external change to a file you're editing. If the browser asks for folder permission again, use **Reopen project**. Files open as plain text if their syntax highlighting package is unavailable offline.
 
 ## Roadmap
 
 1. **Language servers.** Connect an LSP server for project-aware navigation and completion.
 2. **Debugging, terminal and SFTP.** Build on the optional agent.
-3. **Git depth.** Merge/rebase, conflict resolution, pull requests, org repositories.
+3. **Git depth.** Merge/rebase, conflict resolution, pull request review and org repositories.
 4. **PHP/Jupyter.** php-wasm and a cell-based notebook.
 5. **Tauri.** A sidecar started on demand for one-click power and offline work.
 

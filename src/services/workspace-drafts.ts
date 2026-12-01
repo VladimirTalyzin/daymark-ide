@@ -1,14 +1,20 @@
+export interface WorkspaceDraft {
+  text: string;
+  localRevision?: string;
+}
+
 export class WorkspaceDrafts {
   private database: Promise<IDBDatabase> | undefined;
 
-  read(projectId: string, path: string): Promise<string | undefined> {
-    return this.transaction('readonly', (store) => store.get([projectId, path]));
+  async read(projectId: string, path: string): Promise<WorkspaceDraft | undefined> {
+    const stored = await this.transaction<WorkspaceDraft | string>('readonly', (store) => store.get([projectId, path]));
+    return typeof stored === 'string' ? { text: stored } : stored;
   }
 
-  async record(projectId: string, texts: ReadonlyMap<string, string>): Promise<void> {
-    if (!texts.size) return;
+  async record(projectId: string, drafts: ReadonlyMap<string, WorkspaceDraft>): Promise<void> {
+    if (!drafts.size) return;
     await this.transaction('readwrite', (store) => {
-      for (const [path, text] of texts) store.put(text, [projectId, path]);
+      for (const [path, draft] of drafts) store.put(draft, [projectId, path]);
     });
   }
 

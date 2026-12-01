@@ -91,16 +91,24 @@ export function loadPending(owner: string, repo: string, branch: string): Pendin
 }
 
 export function savePending(owner: string, repo: string, branch: string, pending: PendingCommit[]): void {
-  writeJson(`daymark.git.pending.${repoKey(owner, repo, branch)}`, pending);
+  const key = `daymark.git.pending.${repoKey(owner, repo, branch)}`;
+  if (pending.length) localStorage.setItem(key, JSON.stringify(pending));
+  else localStorage.removeItem(key);
 }
 
-export function loadStaged(owner: string, repo: string, branch: string): string[] {
+export function loadLegacyStaged(owner: string, repo: string, branch: string): string[] {
   const value = readJson<string[]>(`daymark.git.staged.${repoKey(owner, repo, branch)}`);
   return Array.isArray(value) ? value.filter((path) => typeof path === 'string') : [];
 }
 
-export function saveStaged(owner: string, repo: string, branch: string, staged: Iterable<string>): void {
-  writeJson(`daymark.git.staged.${repoKey(owner, repo, branch)}`, [...staged]);
+export function clearLegacyStaged(remote: RemoteConfig, paths?: ReadonlySet<string>): void {
+  const { owner, repo, branch } = remote;
+  const key = `daymark.git.staged.${repoKey(owner, repo, branch)}`;
+  try {
+    const remainder = paths ? loadLegacyStaged(owner, repo, branch).filter((path) => !paths.has(path)) : [];
+    if (remainder.length) localStorage.setItem(key, JSON.stringify(remainder));
+    else localStorage.removeItem(key);
+  } catch { /* Leave the legacy selection available if it could not be updated. */ }
 }
 
 /* ── Working-copy overlay for GitHub projects ─────────────────────── */

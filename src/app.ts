@@ -9,11 +9,12 @@ import {
 } from './capabilities';
 import { sortCapabilities, syntaxLanguageFor, type FileSyntaxLanguage } from './capability-context';
 import { isTypeScriptInput } from './services/project-typescript-paths';
-import type { ProjectTypeDiagnostic } from './services/project-typescript';
+import type { ProjectCodeLocation, ProjectTypeDiagnostic } from './services/project-typescript';
 import type { SyntaxIssue, SyntaxLanguage } from './services/syntax';
 import { PwaController } from './services/pwa';
-import { WorkspaceDrafts } from './services/workspace-drafts';
-import type { AgentDiagnostic, AgentTool, AgentWorkspace, LocalAgentClient } from './services/agent';
+import { WorkspaceDrafts, type WorkspaceDraft } from './services/workspace-drafts';
+import type { AgentDiagnostic, AgentSearchResult, AgentTool, AgentWorkspace, LocalAgentClient } from './services/agent';
+import { searchProject, type ProjectSearchResult } from './services/project-search';
 import { ThemeController, type ThemeMode } from './theme';
 import { i18n, t, LOCALE_LABELS, LOCALE_SHORT, type LanguageMode, type Locale, type MessageKey } from './i18n';
 import { canFormat, formatSource } from './services/format';
@@ -23,10 +24,12 @@ import { GitHubClient, GitHubError, type GitHubCommit, type GitHubUser } from '.
 import { clearToken, loadCachedUser, loadToken, saveCachedUser, saveToken } from './git/storage';
 import { parseRepoInput, repoUrl, sanitizeRepoName, shortSha } from './git/utils';
 import type {
-  AppState, Capability, FileNode, OutlineItem, PanelId, ProjectMeta, ProjectSource, Tab,
+  AppState, Capability, FileNode, LocalFileSnapshot, OutlineItem, PanelId, ProjectMeta, ProjectSource, Tab,
 } from './types';
 
 type ToastKind = 'info' | 'success' | 'error';
+type SearchMode = 'names' | 'contents' | 'agent';
+const MAX_CONTENT_QUERY_LENGTH = 256;
 
 interface ToastItem {
   id: number;
@@ -119,6 +122,8 @@ const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
 const mod = isMac ? '⌘' : 'Ctrl';
 const nextErrorKeys = isMac ? '⌃⌘↓ / F2' : 'F2';
 const previousErrorKeys = isMac ? '⌃⌘↑ / ⇧F2' : 'Shift+F2';
+const definitionKeys = `${mod}+Shift+. / F12`;
+const navigationBackKeys = `${mod}+Shift+,`;
 
 function errorShortcutDirection(event: KeyboardEvent): 1 | -1 | undefined {
   if (event.key === 'F2' && !event.altKey && !event.ctrlKey && !event.metaKey) return event.shiftKey ? -1 : 1;
@@ -167,17 +172,21 @@ export class App {
   private projectTypeJob: Promise<ProjectTypeResult> | null = null;
   private projectTypeResult: ProjectTypeResult | null = null;
   private projectTypeError = '';
+  private definitionLookup: AbortController | undefined;
+  private definitionHistory: { project: ProjectSource; locations: ProjectCodeLocation[] } | undefined;
   private saveTimers = new Map<string, number>();
   private readonly drafts = new WorkspaceDrafts();
   private readonly saveJobs = new Map<Tab, Promise<void>>();
+  private readonly localConflicts = new WeakMap<Tab, LocalFileSnapshot>();
+  private localConflictDialog: HTMLDialogElement | null = null;
   private readonly previewDemo = new URLSearchParams(location.search).has('demo');
   private localAgent: AgentConnection | null = null;
   private agentConnect: AbortController | null = null;
   private agentRun: AbortController | null = null;
   private agentOutput: { text: string; kind: 'out' | 'err' | 'sys' }[] = [];
   private agentDiagnostics = new Map<AgentTool, AgentDiagnostic[]>();
-  private agentSearch: AbortController | null = null;
-  private contentSearch = false;
+  private searchRun: AbortController | null = null;
+  private searchMode: SearchMode = 'names';
   private searchText = '';
   private statusTimer: number | undefined;
   private tabObserver: ResizeObserver | null = null;
@@ -737,6 +746,7 @@ export class App {
   }
 
   private renderLayout(): void {
+    if (this.state.leftPanel !== 'search') this.stopProjectSearch();
     this.els.workbench.classList.toggle('left-closed', !this.state.leftPanel);
     this.els.workbench.classList.toggle('right-closed', !this.state.rightPanel);
     this.els.workbench.classList.toggle('bottom-closed', !this.state.bottomPanel);
@@ -1001,9 +1011,11 @@ export class App {
 
   private onProjectOpened(project: ProjectSource): void {
     this.closePopover();
+    this.localConflictDialog?.close();
     this.unavailableProject = null;
     this.state.project = project;
-    this.contentSearch = false;
+    this.stopProjectSearch();
+    this.searchMode = 'names';
     this.searchText = '';
     this.clearAgent();
     this.scheduleProjectTypeCheck(0, true);
@@ -1031,9 +1043,11 @@ export class App {
     this.persistedTabs = '';
     this.renderTitlebar();
     if (this.state.leftPanel === 'git') this.renderGitPanel();
+    if (this.state.leftPanel === 'search') this.renderSearchPanel(this.els.leftBody);
 
     const saved = this.loadTabs(project.id, project.legacyStorageId);
-    const valid = saved.tabs.filter((item) => project.files.includes(item.path));
+    // A removed local file may still have a draft. Resolve it when its tab loads.
+    const valid = project.kind === 'local' ? saved.tabs : saved.tabs.filter((item) => project.files.includes(item.path));
     if (valid.length) {
       this.tabs.restore(valid, saved.active);
       return;
@@ -1149,6 +1163,7 @@ export class App {
     }
     for (const tab of this.tabs.tabs) {
       const badge = iconBadge(tab.path);
+      const conflicted = this.localConflicts.has(tab);
       const element = h('div', {
         class: `tab${tab.path === this.tabs.activePath ? ' active' : ''}${tab.pinned ? ' pinned' : ''}${tab.preview ? ' preview' : ''}${tab.dirty ? ' dirty' : ''}`,
         role: 'tab',
@@ -1156,11 +1171,11 @@ export class App {
         title: tab.path,
         dataset: { path: tab.path },
         onclick: (event: MouseEvent) => {
-          if ((event.target as HTMLElement).closest('.tab-pin, .tab-close')) return;
+          if ((event.target as HTMLElement).closest('.tab-pin, .tab-close, .tab-conflict')) return;
           this.tabs.activate(tab.path);
         },
         ondblclick: (event: MouseEvent) => {
-          if ((event.target as HTMLElement).closest('.tab-pin, .tab-close')) return;
+          if ((event.target as HTMLElement).closest('.tab-pin, .tab-close, .tab-conflict')) return;
           if (tab.preview) {
             this.tabs.open(tab.path, tab.name, { preview: false, pinned: false });
           } else {
@@ -1174,7 +1189,10 @@ export class App {
       },
         h('span', { class: 'tab-badge', style: `--badge:${badge.color}`, text: badge.label }),
         h('span', { class: 'tab-name', text: tab.name }),
-        tab.dirty ? h('span', { class: 'tab-dirty', title: t('tabs.unsaved') }) : null,
+        conflicted ? h('button', {
+          class: 'tab-conflict', type: 'button', title: t('tabs.compareDisk'), 'aria-label': t('tabs.compareDisk'),
+          onclick: () => { const project = this.state.project; if (project) void this.reviewLocalConflict(project, tab); },
+        }, h('span', { html: icon('info', 12) })) : tab.dirty ? h('span', { class: 'tab-dirty', title: t('tabs.unsaved') }) : null,
         h('button', {
           class: 'tab-pin', title: tab.pinned ? t('tabs.unpin') : t('tabs.pin'),
           'aria-label': tab.pinned ? t('tabs.unpin') : t('tabs.pin'),
@@ -1206,25 +1224,37 @@ export class App {
     this.els.editorWrap.classList.add('has-tab');
     if (this.editor.activeTab === tab) return;
     let recovered = false;
+    let localDisk: LocalFileSnapshot | undefined;
     const read = async () => {
+      const path = tab.path;
       const draftPromise = this.drafts.read(project.id, tab.path).catch(() => undefined);
-      const [draft, stored] = await Promise.all([draftPromise, project.readFile(tab.path).then(
+      const readStored = async () => {
+        if (!project.readLocalFile) return project.readFile(path);
+        localDisk = await project.readLocalFile(path);
+        if (localDisk.text === null) throw new Error(t('error.fileNotFound', { path }));
+        return localDisk.text;
+      };
+      const [draft, stored] = await Promise.all([draftPromise, readStored().then(
         (text) => ({ ok: true as const, text }),
         (error: unknown) => ({ ok: false as const, error }),
       )]);
-      if (draft !== undefined && (!stored.ok || draft !== stored.text)) {
+      if (draft !== undefined && (!stored.ok || draft.text !== stored.text)) {
         recovered = true;
-        return draft;
+        tab.localRevision = draft.localRevision;
+        return draft.text;
       }
+      tab.localRevision = localDisk?.revision ?? undefined;
       if (draft !== undefined) void this.drafts.clear(project.id, tab.path).catch(() => undefined);
       if (stored.ok) return stored.text;
       throw stored.error;
     };
     this.editorLoad = this.editor.show(tab, project, read).then(() => {
-      if (this.tabs.active !== tab) return;
+      if (this.state.project !== project || this.tabs.active !== tab) return;
+      if (localDisk?.text === null && !recovered) { this.tabs.close(tab.path, true); return; }
       if (recovered && this.editor.isShowing(tab)) {
         this.tabs.setDirty(tab.path, true);
-        this.showToast(t('tabs.draftRecovered', { file: tab.name }), 'info');
+        if (localDisk && localDisk.revision !== tab.localRevision) this.markLocalConflict(project, tab, localDisk);
+        else this.showToast(t('tabs.draftRecovered', { file: tab.name }), 'info');
       }
       this.scheduleOutline();
       this.scheduleSyntaxCheck();
@@ -1293,24 +1323,190 @@ export class App {
     return this.editor.isShowing(tab) ? this.editor.getValue() : tab.state?.doc.toString();
   }
 
-  private saveTab(tab: Tab, silent: boolean): Promise<void> {
+  private tabDraft(tab: Tab): WorkspaceDraft | undefined {
+    const text = this.tabText(tab);
+    return text === undefined ? undefined : { text, localRevision: tab.localRevision };
+  }
+
+  private markLocalConflict(project: ProjectSource, tab: Tab, disk: LocalFileSnapshot): void {
+    const previous = this.localConflicts.get(tab);
+    this.localConflicts.set(tab, disk);
+    if (previous?.revision === disk.revision) return;
+    this.renderTabs();
+    this.showToast(t(disk.text === null ? 'tabs.diskRemoved' : 'tabs.diskChanged', { file: tab.name }), 'info', {
+      label: t('tabs.compareDisk'), run: () => void this.reviewLocalConflict(project, tab),
+    });
+  }
+
+  private async preserveLocalDraft(project: ProjectSource, tab: Tab): Promise<void> {
+    const draft = tab.dirty ? this.tabDraft(tab) : undefined;
+    if (!draft) return;
+    try {
+      await this.drafts.record(project.id, new Map([[tab.path, draft]]));
+    } catch {
+      this.showToast(t('tabs.draftStorageError'), 'error');
+    }
+  }
+
+  private async refreshOpenLocalFiles(): Promise<void> {
+    const project = this.state.project;
+    if (!project?.readLocalFile) return;
+    const read = project.readLocalFile;
+    let updated = false;
+    await Promise.all(this.tabs.tabs.map(async (tab) => {
+      if (!tab.state || this.saveJobs.has(tab)) return;
+      const { path, localRevision } = tab;
+      const disk = await read(path).catch(() => undefined);
+      if (!disk || this.state.project !== project || !this.tabs.tabs.includes(tab) || tab.path !== path
+        || this.saveJobs.has(tab) || tab.localRevision !== localRevision) return;
+      if (disk.revision === localRevision) {
+        if (this.localConflicts.delete(tab)) this.renderTabs();
+      } else if (tab.dirty || disk.text === null) {
+        this.markLocalConflict(project, tab, disk);
+        await this.preserveLocalDraft(project, tab);
+      } else {
+        this.acceptLocalSnapshot(tab, disk);
+        updated = true;
+      }
+    }));
+    if (updated && this.state.project === project) this.refreshLocalFileTools();
+  }
+
+  private acceptLocalSnapshot(tab: Tab, disk: LocalFileSnapshot): void {
+    this.localConflicts.delete(tab);
+    if (disk.text === null) {
+      this.tabs.close(tab.path, true);
+      return;
+    }
+    tab.localRevision = disk.revision;
+    this.editor.replaceFromDisk(tab, disk.text);
+    this.tabs.setDirty(tab.path, false);
+    this.renderTabs();
+  }
+
+  private refreshLocalFileTools(): void {
+    this.scheduleOutline();
+    this.scheduleSyntaxCheck(0);
+    this.scheduleAnalysis(0);
+    this.scheduleProjectTypeCheck(0, true);
+    this.applyEditorDiagnostics();
+  }
+
+  private async reviewLocalConflict(project: ProjectSource, tab: Tab): Promise<void> {
+    if (!project.readLocalFile || this.state.project !== project || !this.tabs.tabs.includes(tab)) return;
+    try {
+      const path = tab.path;
+      const disk = await project.readLocalFile(path);
+      if (this.state.project !== project || !this.tabs.tabs.includes(tab) || tab.path !== path) return;
+      this.markLocalConflict(project, tab, disk);
+      await this.preserveLocalDraft(project, tab);
+      this.showLocalConflict(project, tab, disk);
+    } catch (error) {
+      this.showToast(error instanceof Error ? error.message : String(error), 'error');
+    }
+  }
+
+  private showLocalConflict(project: ProjectSource, tab: Tab, disk: LocalFileSnapshot): void {
+    const value = this.tabText(tab);
+    if (value === undefined || !project.readLocalFile || this.state.project !== project || !this.tabs.tabs.includes(tab)) return;
+    const path = tab.path;
+    const title = t('tabs.diskConflictTitle', { file: tab.name });
+    const dialog = h('dialog', { class: 'git-modal local-conflict', 'aria-label': title });
+    const diffHost = h('div', { class: 'diff-body' });
+    const diff = new DiffView(diffHost);
+    const diskButton = h('button', { class: 'btn btn-ghost', type: 'button', text: t(disk.text === null ? 'tabs.keepRemoved' : 'tabs.useDisk') });
+    const editorButton = h('button', { class: 'btn btn-primary', type: 'button', text: t(disk.text === null ? 'tabs.restoreFile' : 'tabs.useEditor') });
+    diskButton.disabled = editorButton.disabled = true;
+    const error = h('div', { class: 'form-error', role: 'alert', hidden: true });
+    const read = project.readLocalFile;
+    const inScope = () => dialog.open && this.state.project === project && this.tabs.tabs.includes(tab) && tab.path === path;
+    const resolve = async (keepEditor: boolean) => {
+      if (!inScope() || diskButton.disabled) return;
+      diskButton.disabled = editorButton.disabled = true;
+      error.hidden = true;
+      try {
+        if (keepEditor) {
+          await this.saveTab(tab, false, disk.revision);
+        } else {
+          await this.saveJobs.get(tab);
+          const latest = await read(path);
+          if (!inScope()) return;
+          if (disk.revision !== latest.revision) { this.showLocalConflict(project, tab, latest); return; }
+          await this.drafts.clear(project.id, path);
+          if (!inScope()) return;
+          this.acceptLocalSnapshot(tab, latest);
+          this.refreshLocalFileTools();
+          if (latest.text === null) void this.refreshProject();
+        }
+        if (dialog.open) dialog.close();
+      } catch (reason) {
+        error.textContent = reason instanceof Error ? reason.message : String(reason);
+        error.hidden = false;
+        diskButton.disabled = editorButton.disabled = false;
+      }
+    };
+    diskButton.onclick = () => void resolve(false);
+    editorButton.onclick = () => void resolve(true);
+    dialog.append(
+      h('div', { class: 'git-modal-head' }, h('strong', { text: title }),
+        this.iconButton('close', t('common.close'), () => dialog.close())),
+      h('p', { class: 'git-modal-note', text: t(disk.text === null ? 'tabs.diskRemovedNote' : 'tabs.diskConflictNote') }),
+      diffHost,
+      error,
+      h('div', { class: 'git-modal-actions' }, diskButton, editorButton),
+    );
+    dialog.addEventListener('close', () => {
+      diff.destroy();
+      dialog.remove();
+      if (this.localConflictDialog === dialog) this.localConflictDialog = null;
+    });
+    this.localConflictDialog?.close();
+    this.localConflictDialog = dialog;
+    this.overlay.append(dialog);
+    dialog.showModal();
+    void diff.show(path, disk.text ?? '', value).then(() => {
+      if (dialog.open) diskButton.disabled = editorButton.disabled = false;
+      else diff.destroy();
+    }).catch(() => {
+      if (!dialog.open) return;
+      error.textContent = t('tabs.diskDiffError');
+      error.hidden = false;
+      diskButton.disabled = editorButton.disabled = true;
+    });
+  }
+
+  private saveTab(tab: Tab, silent: boolean, reviewedRevision?: string | null): Promise<void> {
     const project = this.state.project;
     if (!project?.writeFile || project.readOnly) return Promise.resolve();
     const previous = this.saveJobs.get(tab) ?? Promise.resolve();
-    const task = previous.then(() => this.writeTab(project, tab, silent));
+    const task = previous.then(() => this.writeTab(project, tab, silent, reviewedRevision));
     this.saveJobs.set(tab, task);
     return task.finally(() => {
       if (this.saveJobs.get(tab) === task) this.saveJobs.delete(tab);
     });
   }
 
-  private async writeTab(project: ProjectSource, tab: Tab, silent: boolean): Promise<void> {
+  private async writeTab(project: ProjectSource, tab: Tab, silent: boolean, reviewedRevision?: string | null): Promise<void> {
     if (this.state.project !== project || !this.tabs.tabs.includes(tab)) return;
     const path = tab.path;
     const value = this.tabText(tab);
     if (value === undefined) return;
     try {
-      await project.writeFile?.(path, value);
+      if (project.saveLocalFile) {
+        const expected = reviewedRevision === undefined ? tab.localRevision : reviewedRevision;
+        const result = await project.saveLocalFile(path, value, expected);
+        if (this.state.project !== project || tab.path !== path || !this.tabs.tabs.includes(tab)) return;
+        if (!result.saved) {
+          this.markLocalConflict(project, tab, result.disk);
+          await this.preserveLocalDraft(project, tab);
+          if (!silent) this.showLocalConflict(project, tab, result.disk);
+          return;
+        }
+        tab.localRevision = result.revision;
+        if (this.localConflicts.delete(tab)) { this.renderTabs(); this.renderTree(); }
+      } else {
+        await project.writeFile?.(path, value);
+      }
       if (this.state.project !== project || tab.path !== path || !this.tabs.tabs.includes(tab)) return;
       const saved = this.tabText(tab) === value;
       if (saved) {
@@ -1325,7 +1521,8 @@ export class App {
     } catch (error) {
       this.showToast(error instanceof Error ? error.message : String(error), 'error');
       if (tab.dirty && this.state.project === project) {
-        await this.drafts.record(project.id, new Map([[path, this.tabText(tab) ?? value]])).catch(() => undefined);
+        const draft = this.tabDraft(tab) ?? { text: value, localRevision: tab.localRevision };
+        await this.drafts.record(project.id, new Map([[path, draft]])).catch(() => undefined);
       }
     }
   }
@@ -1338,18 +1535,19 @@ export class App {
     for (;;) {
       const dirty = this.tabs.tabs.filter((tab) => tab.dirty);
       if (!dirty.length) break;
-      const snapshot = new Map<string, string>();
+      const snapshot = new Map<string, WorkspaceDraft>();
       for (const tab of dirty) {
-        const value = this.tabText(tab);
-        if (value === undefined) throw new Error(t('tabs.draftStorageError'));
-        snapshot.set(tab.path, value);
+        const draft = this.tabDraft(tab);
+        if (!draft) throw new Error(t('tabs.draftStorageError'));
+        snapshot.set(tab.path, draft);
       }
       try {
         await this.drafts.record(project.id, snapshot);
       } catch {
         throw new Error(t('tabs.draftStorageError'));
       }
-      if (this.tabs.tabs.every((tab) => !tab.dirty || snapshot.get(tab.path) === this.tabText(tab))) {
+      if (this.tabs.tabs.every((tab) => !tab.dirty || (snapshot.get(tab.path)?.text === this.tabText(tab)
+        && snapshot.get(tab.path)?.localRevision === tab.localRevision))) {
         this.showToast(t('tabs.draftPreserved', { count: snapshot.size }), 'info');
         break;
       }
@@ -1649,6 +1847,8 @@ export class App {
     try {
       await project.refresh?.();
       if (this.state.project !== project) return;
+      await this.refreshOpenLocalFiles();
+      if (this.state.project !== project) return;
       this.renderTree();
       this.scheduleProjectTypeCheck(0, true);
       this.showToast(t('tree.refreshed'), 'success');
@@ -1885,27 +2085,25 @@ export class App {
   }
 
   private renderSearchPanel(body: HTMLElement): void {
-    this.agentSearch?.abort();
-    this.agentSearch = null;
+    this.stopProjectSearch();
     clear(body);
     const project = this.state.project;
     if (!project) {
       body.append(this.emptyState('search', t('search.noProjectTitle'), t('search.noProjectText')));
       return;
     }
-    if (project.kind === 'local') {
-      body.append(h('div', { class: 'search-modes' },
-        ...(['search.names', 'search.contents'] as const).map((key, index) => h('button', {
-          class: 'btn btn-ghost small', 'aria-pressed': String(this.contentSearch === Boolean(index)),
-          onclick: () => {
-            if (this.contentSearch === Boolean(index)) return;
-            this.contentSearch = Boolean(index);
-            this.renderSearchPanel(body);
-          },
-        }, t(key))),
-      ));
-    }
-    if (this.contentSearch && !this.localAgent) {
+    const modes: SearchMode[] = ['names', 'contents'];
+    if (project.kind === 'local') modes.push('agent');
+    body.append(h('div', { class: 'search-modes' }, ...modes.map((mode) => h('button', {
+      type: 'button', class: 'btn btn-ghost small', 'aria-pressed': String(this.searchMode === mode),
+      onclick: () => {
+        if (this.searchMode === mode) return;
+        this.searchMode = mode;
+        if (mode !== 'names') this.searchText = this.searchText.slice(0, MAX_CONTENT_QUERY_LENGTH);
+        this.renderSearchPanel(body);
+      },
+    }, t(`search.${mode}`)))));
+    if (this.searchMode === 'agent' && !this.localAgent) {
       body.append(h('div', { class: 'panel-note', text: t('search.contentsNeedAgent') }),
         h('div', { class: 'search-modes' },
           h('button', { class: 'btn btn-primary small', onclick: () => this.openAgentDialog() }, t('agent.connect')),
@@ -1913,9 +2111,15 @@ export class App {
       return;
     }
 
+    if (this.searchMode === 'agent') body.append(h('div', { class: 'panel-note', text: t('search.agentScope') }));
+    if (this.searchMode === 'contents' && project.kind === 'github') {
+      body.append(h('div', { class: 'panel-note', text: t('search.githubScope') }));
+    }
+
     const input = h('input', {
       class: 'tree-filter', value: this.searchText, autofocus: true,
-      placeholder: t(this.contentSearch ? 'search.contentsPrompt' : 'search.placeholder'),
+      placeholder: t(this.searchMode === 'names' ? 'search.placeholder' : 'search.contentsPrompt'),
+      maxlength: this.searchMode === 'names' ? undefined : MAX_CONTENT_QUERY_LENGTH,
     });
     const results = h('div', { class: 'search-results' });
     body.append(
@@ -1924,8 +2128,8 @@ export class App {
     );
     const draw = (query: string) => {
       clear(results);
-      if (this.contentSearch) {
-        this.queueAgentSearch(query, results);
+      if (this.searchMode !== 'names') {
+        this.queueProjectSearch(project, query, results);
         return;
       }
       const q = query.trim().toLowerCase();
@@ -1954,27 +2158,62 @@ export class App {
       this.searchText = input.value;
       draw(this.searchText);
     });
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && !event.isComposing && this.searchMode !== 'names') draw(this.searchText);
+    });
     draw(this.searchText);
     setTimeout(() => input.focus(), 40);
   }
 
-  private queueAgentSearch(query: string, host: HTMLElement): void {
-    this.agentSearch?.abort();
-    const agent = this.localAgent;
-    if (!agent || !query.trim()) return;
+  private stopProjectSearch(): void {
+    this.searchRun?.abort();
+    this.searchRun = null;
+  }
+
+  private queueProjectSearch(project: ProjectSource, query: string, host: HTMLElement): void {
+    this.stopProjectSearch();
+    if (!query.trim()) return;
     const controller = new AbortController();
-    this.agentSearch = controller;
-    host.append(h('div', { class: 'search-hint', role: 'status', text: t('search.contentsPending') }));
-    const timer = window.setTimeout(() => void this.renderAgentSearch(agent.client, query, host, controller.signal), 250);
+    this.searchRun = controller;
+    const agent = this.searchMode === 'agent' ? this.localAgent?.client : undefined;
+    host.append(h('div', { class: 'search-progress' },
+      h('span', { class: 'search-hint', role: 'status', text: t('search.contentsPending') }),
+      h('button', { type: 'button', class: 'btn btn-ghost small', text: t('search.contentsCancel'), onclick: () => {
+        this.stopProjectSearch();
+        clear(host);
+        host.append(h('div', { class: 'search-hint', role: 'status', text: t('search.contentsCanceled') }));
+      } }),
+    ));
+    const timer = window.setTimeout(() => void this.renderProjectSearch(project, agent, query, host, controller), 250);
     controller.signal.addEventListener('abort', () => window.clearTimeout(timer), { once: true });
   }
 
-  private async renderAgentSearch(client: LocalAgentClient, query: string, host: HTMLElement, signal: AbortSignal): Promise<void> {
+  private async renderProjectSearch(
+    project: ProjectSource,
+    agent: LocalAgentClient | undefined,
+    query: string,
+    host: HTMLElement,
+    controller: AbortController,
+  ): Promise<void> {
+    const { signal } = controller;
     try {
-      const result = await client.search(query, signal);
+      let result: AgentSearchResult | ProjectSearchResult;
+      if (agent) result = await agent.search(query, signal);
+      else {
+        signal.throwIfAborted();
+        const liveText = new Map<string, string>();
+        for (const tab of this.tabs.tabs) {
+          const text = tab.dirty ? this.tabText(tab) : undefined;
+          if (text !== undefined) liveText.set(tab.path, text);
+        }
+        result = await searchProject(project, query, liveText, signal);
+      }
       if (signal.aborted || !host.isConnected) return;
       clear(host);
-      if (!result.matches.length) host.append(h('div', { class: 'search-hint', text: t('search.noMatches') }));
+      if (!result.matches.length) {
+        const noAvailableFiles = 'available' in result && project.kind === 'github' && !result.available;
+        host.append(h('div', { class: 'search-hint', text: t(noAvailableFiles ? 'search.githubEmpty' : 'search.noMatches') }));
+      }
       for (const match of result.matches) {
         host.append(h('button', {
           class: 'search-result search-text-result', title: `${match.path}:${match.line}:${match.column}`,
@@ -1985,10 +2224,18 @@ export class App {
         )));
       }
       if (result.truncated) host.append(h('div', { class: 'search-hint', text: t('search.contentsTruncated') }));
+      if ('available' in result) {
+        if (result.limited) host.append(h('div', { class: 'search-hint', text: t('search.contentsLimited', {
+          scanned: result.searched + result.skipped, total: result.available,
+        }) }));
+        if (result.skipped) host.append(h('div', { class: 'search-hint', text: t('search.contentsSkipped', { count: result.skipped }) }));
+      }
     } catch (error) {
       if (signal.aborted || !host.isConnected) return;
       clear(host);
       host.append(h('div', { class: 'search-hint', role: 'status', text: error instanceof Error ? error.message : String(error) }));
+    } finally {
+      if (this.searchRun === controller) this.searchRun = null;
     }
   }
 
@@ -1999,7 +2246,7 @@ export class App {
     if (!button) return;
     let badge = button.querySelector<HTMLElement>('.rail-badge');
     const count = this.git?.loaded
-      ? this.git.files.filter((file) => file.status !== 'ignored').length + this.git.pending.length
+      ? this.git.dirtyCount + this.git.pending.length
       : 0;
     if (!count) {
       badge?.remove();
@@ -2141,9 +2388,9 @@ export class App {
 
   private renderGitToolbar(): HTMLElement {
     const git = this.git!;
-    const unstaged = git.files.filter((file) => !file.staged && file.status !== 'ignored').length;
+    const unstaged = git.unstagedFiles.length;
     const stageAll = h('button', {
-      class: 'gp-tool strong', title: t('git.stageAll'), disabled: !unstaged,
+      class: 'gp-tool strong', title: t('git.stageAll'), disabled: !unstaged || Boolean(this.gitBusy),
       onclick: () => void this.stageAllGit(),
     }, h('span', { html: icon('plus', 13) }), h('span', { text: t('git.stageAll') }), h('span', { class: 'gp-count', text: String(unstaged) }));
     const ignore = h('button', { class: 'gp-tool icon-only', title: t('git.createGitignore'), onclick: (event: MouseEvent) => this.showGitignoreMenu(event) }, h('span', { html: icon('file', 14) }));
@@ -2162,9 +2409,14 @@ export class App {
 
   private renderGitChanges(host: HTMLElement): void {
     const git = this.git!;
-    const staged = git.files.filter((file) => file.staged && file.status !== 'ignored');
-    const changed = git.files.filter((file) => !file.staged && file.status !== 'ignored');
+    const staged = git.stagedFiles;
+    const changed = git.unstagedFiles;
     const ignored = git.files.filter((file) => file.status === 'ignored');
+    if (git.legacyStagedPaths.length) {
+      host.append(h('div', { class: 'panel-note' }, t('git.legacyStage', { count: git.legacyStagedPaths.length }), ' ',
+        h('button', { class: 'gp-link', text: t('git.clearLegacyStage'), onclick: () => { git.dismissLegacyStage(); this.renderGitPanel(); } }),
+      ));
+    }
     if (git.pending.length) {
       host.append(h('div', { class: 'gp-ahead' },
         h('span', { class: 'gp-ahead-icon', html: icon('cloud', 14) }),
@@ -2197,7 +2449,7 @@ export class App {
       h('span', { class: 'gp-count', text: String(files.length) }),
     );
     if (kind === 'staged') {
-      head.append(h('button', { class: 'gp-link', text: t('git.unstageAll'), onclick: () => { this.git?.unstageAll(); this.renderGitPanel(); } }));
+      head.append(h('button', { class: 'gp-link', text: t('git.unstageAll'), disabled: Boolean(this.gitBusy), onclick: () => void this.unstageAllGit() }));
     }
     section.append(head);
     const tree = buildTree(files.map((file) => file.path));
@@ -2244,11 +2496,9 @@ export class App {
 
   private renderGitFileRow(file: GitFile, depth: number, kind: 'staged' | 'changes' | 'ignored'): HTMLElement {
     const check = h('input', { type: 'checkbox', class: 'gp-check', checked: file.staged, disabled: kind === 'ignored' || Boolean(this.gitBusy) });
+    check.setAttribute('aria-label', t(file.staged ? 'git.unstage' : 'git.stage'));
     check.addEventListener('change', () => {
-      if (!this.git) return;
-      if (check.checked) this.git.stage(file.path);
-      else this.git.unstage(file.path);
-      this.renderGitPanel();
+      void this.setGitStaged(file.path, check.checked);
     });
     check.addEventListener('click', (event) => event.stopPropagation());
     const letter = this.gitStatusLetter(file.status);
@@ -2256,7 +2506,7 @@ export class App {
       class: `gp-file status-${file.status}`,
       style: `--depth:${depth}`,
       title: file.path,
-      onclick: () => void this.openDiff(file.path),
+      onclick: () => void this.openDiff(file.path, this.gitDiffMode(file.path, kind)),
       oncontextmenu: (event: MouseEvent) => this.showGitFileMenu(event, file),
     },
       check,
@@ -2380,18 +2630,58 @@ export class App {
   }
 
   private async stageAllGit(): Promise<void> {
-    const git = this.git;
-    if (!git || this.gitBusy) return;
-    try {
+    await this.changeGitStage('git.stageAll', async (git) => {
       if (!(await this.flushDirty()) || this.git !== git) return;
       await git.refreshStatus();
       if (this.git !== git) return;
-      const count = git.stageAll();
-      this.renderGitPanel();
+      const count = await git.stageAll();
       if (count) this.setStatus(t('git.commitCount', { count }), 'info');
+    });
+  }
+
+  private async setGitStaged(path: string, staged: boolean): Promise<void> {
+    await this.changeGitStage(staged ? 'git.stage' : 'git.unstage', async (git) => {
+      if (!staged) {
+        await git.unstage(path);
+        return;
+      }
+      const tab = this.tabs.tabs.find((item) => item.path === path && item.dirty);
+      if (tab) await this.saveTab(tab, true);
+      if (tab?.dirty || this.git !== git) return;
+      await git.refreshStatus();
+      if (this.git === git) await git.stage(path);
+    });
+  }
+
+  private async unstageAllGit(): Promise<void> {
+    await this.changeGitStage('git.unstageAll', (git) => git.unstageAll());
+  }
+
+  private async changeGitStage(
+    label: 'git.stage' | 'git.stageAll' | 'git.unstage' | 'git.unstageAll',
+    run: (git: GitController) => Promise<void>,
+  ): Promise<void> {
+    const git = this.git;
+    if (!git || this.gitBusy) return;
+    this.gitBusy = `${t(label)}…`;
+    this.renderGitPanel();
+    try {
+      await run(git);
     } catch (error) {
       if (this.git === git) this.showToast(git.errorMessage(error), 'error');
+    } finally {
+      if (this.git === git) {
+        this.gitBusy = '';
+        this.updateGitBadge();
+        this.renderGitPanel();
+        if (this.diffOpen) void this.renderDiffPanel();
+      }
     }
+  }
+
+  private gitDiffMode(path: string, section: 'staged' | 'changes' | 'ignored'): string {
+    if (section === 'staged') return 'staged';
+    return section === 'changes' && this.git?.hasStagedDiff(path) ? 'working-staged' : 'head';
   }
 
   private async refreshGit(): Promise<void> {
@@ -2432,8 +2722,6 @@ export class App {
     this.gitBusy = `${t('git.commit')}…`;
     this.renderGitPanel();
     try {
-      if (!(await this.flushDirty()) || this.git !== git) return;
-      await git.refreshStatus();
       if (this.git !== git || !git.canCommit || !this.gitMessage.trim()) return;
       await git.commit(this.gitMessage);
       if (this.git !== git) return;
@@ -2442,6 +2730,7 @@ export class App {
       this.showToast(t('git.commitSuccess'), 'success', { label: t('git.push'), run: () => void this.pushGit() });
       this.gitError = '';
       this.gitView = 'changes';
+      if (this.diffOpen) void this.renderDiffPanel();
     } catch (error) {
       if (this.git === git) {
         this.gitError = git.errorMessage(error);
@@ -2466,10 +2755,11 @@ export class App {
     try {
       const commit = await git.push();
       if (this.git !== git) return;
+      const pullRequestUrl = git.pullRequestUrl();
       this.setStatus(t('git.pushSuccess', { branch: git.branch }), 'success');
       this.showToast(t('git.pushSuccess', { branch: git.branch }), 'success', {
-        label: 'GitHub',
-        run: () => window.open(`${repoUrl(owner, repo)}/commit/${commit.sha}`, '_blank', 'noopener'),
+        label: pullRequestUrl ? t('git.openPullRequest') : 'GitHub',
+        run: () => window.open(pullRequestUrl ?? `${repoUrl(owner, repo)}/commit/${commit.sha}`, '_blank', 'noopener'),
       });
       this.gitError = '';
     } catch (error) {
@@ -2531,12 +2821,14 @@ export class App {
     event.preventDefault();
     const git = this.git;
     if (!git) return;
+    const pullRequestUrl = git.pullRequestUrl();
     this.showContextMenu(event.clientX, event.clientY, [
-      { label: t('git.unstageAll'), icon: 'close', run: () => { git.unstageAll(); this.renderGitPanel(); } },
+      { label: t('git.unstageAll'), icon: 'close', run: () => void this.unstageAllGit() },
       { label: t('git.applyIgnore'), icon: 'check', run: () => void this.applyGitignore() },
       { label: t('git.refresh'), icon: 'refresh', run: () => void this.refreshGit() },
       ...(git.canSwitchBranches ? [{ label: t('git.branches'), icon: 'git-branch', run: () => this.openGitBranches() }] : []),
       ...(git.pending.length ? [{ label: t('git.fetchCompare'), icon: 'git-branch', run: () => this.openGitComparison() }] : []),
+      ...(pullRequestUrl ? [{ label: t('git.openPullRequest'), icon: 'link', run: () => window.open(pullRequestUrl, '_blank', 'noopener') }] : []),
       { label: t('git.remoteOpen'), icon: 'link', run: () => { if (git.remote) window.open(repoUrl(git.remote.owner, git.remote.repo), '_blank', 'noopener'); } },
     ]);
   }
@@ -2546,12 +2838,13 @@ export class App {
     event.stopPropagation();
     const git = this.git;
     if (!git) return;
+    const mode = this.gitDiffMode(file.path, file.staged ? 'staged' : file.status === 'ignored' ? 'ignored' : 'changes');
     const actions: MenuAction[] = [
-      { label: file.staged ? t('git.unstage') : t('git.stage'), icon: file.staged ? 'close' : 'plus', run: () => { if (file.staged) git.unstage(file.path); else git.stage(file.path); this.renderGitPanel(); } },
-      { label: t('git.openDiff'), icon: 'file-code', run: () => void this.openDiff(file.path) },
+      { label: t('git.openDiff'), icon: 'file-code', run: () => void this.openDiff(file.path, mode) },
       { label: t('git.copyPath'), icon: 'copy', run: () => void this.copyText(file.path) },
     ];
     if (file.status !== 'ignored') {
+      actions.unshift({ label: t(file.staged ? 'git.unstage' : 'git.stage'), icon: file.staged ? 'close' : 'plus', run: () => void this.setGitStaged(file.path, !file.staged) });
       actions.push({ label: t('git.ignoreFile'), icon: 'lock', run: () => void this.ignoreGitFile(file.path) });
     }
     this.showContextMenu(event.clientX, event.clientY, actions);
@@ -2602,16 +2895,19 @@ export class App {
 
   /* ── Diff view ────────────────────────────────────────────────── */
 
-  private async openDiff(path: string, base: 'head' | 'remote' | string = this.diffBase): Promise<void> {
+  private async openDiff(path: string, base = 'head'): Promise<void> {
+    const request = ++this.diffToken;
     if (!this.git || !this.git.loaded) await this.loadGit();
-    if (!this.git?.loaded) return;
-    if (!this.git.remote) {
+    const git = this.git;
+    if (!git?.loaded || request !== this.diffToken) return;
+    if (!git.remote) {
       this.showToast(t('git.noRemoteText'), 'info');
       return;
     }
-    await this.flushDirty();
-    if (!this.state.project) return;
-    await this.git.refreshStatus().catch(() => undefined);
+    if (base !== 'staged') await this.flushDirty();
+    if (this.git !== git || request !== this.diffToken) return;
+    await git.refreshStatus().catch(() => undefined);
+    if (this.git !== git || request !== this.diffToken) return;
     this.diffPath = path;
     this.diffBase = base;
     this.diffOpen = true;
@@ -2654,17 +2950,29 @@ export class App {
     }
     if (token !== this.diffToken) return;
     clear(panel);
-    const file = git.files.find((item) => item.path === path);
-    const options = [h('option', { value: 'head', text: t('git.head') })];
-    if (git.remote) options.push(h('option', { value: 'remote', text: t('git.remoteBase', { branch: git.branch }) }));
+    const hasSnapshot = git.hasStagedDiff(path);
+    if (!hasSnapshot && (this.diffBase === 'staged' || this.diffBase === 'working-staged')) this.diffBase = 'head';
+    const rows = this.diffBase === 'staged' ? git.stagedFiles
+      : this.diffBase === 'working-staged' ? git.unstagedFiles : git.files;
+    const file = rows.find((item) => item.path === path);
+    const options = [h('option', { value: 'head', text: t('git.diffWorkingBase', { base: t('git.head') }) })];
+    if (hasSnapshot) {
+      options.push(
+        h('option', { value: 'staged', text: t('git.diffStaged') }),
+        h('option', { value: 'working-staged', text: t('git.diffWorkingStage') }),
+      );
+    }
+    if (git.remote) options.push(h('option', { value: 'remote', text: t('git.diffWorkingBase', { base: t('git.remoteBase', { branch: git.branch }) }) }));
     for (const commit of git.pending) {
-      options.push(h('option', { value: commit.sha, text: `↥ ${shortSha(commit.sha)} · ${commit.message.split('\n')[0]}` }));
+      const base = `↥ ${shortSha(commit.sha)} · ${commit.message.split('\n')[0]}`;
+      options.push(h('option', { value: commit.sha, text: t('git.diffWorkingBase', { base }) }));
     }
     for (const commit of this.diffCommits) {
-      options.push(h('option', { value: commit.sha, text: `${shortSha(commit.sha)} · ${commit.message.split('\n')[0]}` }));
+      const base = `${shortSha(commit.sha)} · ${commit.message.split('\n')[0]}`;
+      options.push(h('option', { value: commit.sha, text: t('git.diffWorkingBase', { base }) }));
     }
     if (!options.some((option) => option.value === this.diffBase)) {
-      options.push(h('option', { value: this.diffBase, text: shortSha(this.diffBase) }));
+      options.push(h('option', { value: this.diffBase, text: t('git.diffWorkingBase', { base: shortSha(this.diffBase) }) }));
     }
     const select = h('select', { class: 'diff-base-select', 'aria-label': t('git.compare') }, ...options);
     select.value = this.diffBase;
@@ -2847,13 +3155,16 @@ export class App {
           void git.publishPendingToBranch(name.value).then(({ branch }) => {
             if (this.git !== git) return;
             const branchUrl = `${url}/tree/${branch.split('/').map(encodeURIComponent).join('/')}`;
+            const pullRequestUrl = git.pullRequestUrl(branch);
             if (body.isConnected) {
               form.replaceWith(h('p', { class: 'git-modal-note', role: 'status' },
                 t('git.pushNewBranchSuccess', { branch }), ' ', h('a', { href: branchUrl, target: '_blank', rel: 'noopener' }, t('git.remoteOpen')),
+                pullRequestUrl ? h('span', {}, ' · ', h('a', { href: pullRequestUrl, target: '_blank', rel: 'noopener' }, t('git.openPullRequest'))) : null,
               ));
             }
             this.showToast(t('git.pushNewBranchSuccess', { branch }), 'success', {
-              label: t('git.remoteOpen'), run: () => window.open(branchUrl, '_blank', 'noopener'),
+              label: t(pullRequestUrl ? 'git.openPullRequest' : 'git.remoteOpen'),
+              run: () => window.open(pullRequestUrl ?? branchUrl, '_blank', 'noopener'),
             });
           }).catch((reason: unknown) => {
             publish.disabled = false;
@@ -3493,8 +3804,8 @@ export class App {
   private clearAgent(forget = false): void {
     this.agentConnect?.abort();
     this.agentRun?.abort();
-    this.agentSearch?.abort();
-    this.agentConnect = this.agentRun = this.agentSearch = null;
+    if (this.searchMode === 'agent') this.stopProjectSearch();
+    this.agentConnect = this.agentRun = null;
     this.localAgent = null;
     this.agentOutput = [];
     this.agentDiagnostics.clear();
@@ -3504,7 +3815,7 @@ export class App {
   }
 
   private renderAgentPanels(): void {
-    if (this.state.leftPanel === 'search') this.renderSearchPanel(this.els.leftBody);
+    if (this.state.leftPanel === 'search' && this.searchMode === 'agent') this.renderSearchPanel(this.els.leftBody);
     const panel = this.state.bottomPanel;
     if (panel === 'run' || panel === 'terminal' || panel === 'problems') this.renderPanel(panel);
   }
@@ -3699,14 +4010,18 @@ export class App {
     }
   }
 
-  private async collectProjectTypeResult(project: ProjectSource, signal: AbortSignal, refreshDependencies: boolean): Promise<ProjectTypeResult> {
+  private async collectProjectTypeInputs(project: ProjectSource, signal: AbortSignal, refreshDependencies = false) {
     this.projectTypeInput ??= await import('./services/project-typescript-input');
     signal.throwIfAborted();
     const overlays = new Map<string, string>();
     for (const tab of this.tabs.tabs) {
       if (tab.state && isTypeScriptInput(tab.path)) overlays.set(tab.path, tab.state.doc.toString());
     }
-    const { files, skipped } = await this.projectTypeInput.collectTypeScriptInputs(project, overlays, signal, refreshDependencies);
+    return this.projectTypeInput.collectTypeScriptInputs(project, overlays, signal, refreshDependencies);
+  }
+
+  private async collectProjectTypeResult(project: ProjectSource, signal: AbortSignal, refreshDependencies: boolean): Promise<ProjectTypeResult> {
+    const { files, skipped } = await this.collectProjectTypeInputs(project, signal, refreshDependencies);
     signal.throwIfAborted();
     const diagnostics = await this.capabilities.checkProjectTypes(files);
     signal.throwIfAborted();
@@ -3912,23 +4227,80 @@ export class App {
 
   private async goToProjectProblem(path: string, line: number, column: number): Promise<void> {
     const project = this.state.project;
-    if (!project) return;
+    if (project) await this.goToProjectLocation(project, { path, line, column });
+  }
+
+  private async goToProjectLocation(
+    project: ProjectSource, { path, line, column }: ProjectCodeLocation, canOpen = () => true,
+  ): Promise<boolean> {
     try {
-      if (!project.files.includes(path) && !await project.revealFile?.(path)) {
-        this.showToast(t('error.fileNotFound', { path }), 'info');
-        return;
+      if (!project.files.includes(path) && !this.tabs.tabs.some((tab) => tab.path === path)
+        && !await project.revealFile?.(path)) {
+        if (this.state.project === project && canOpen()) this.showToast(t('error.fileNotFound', { path }), 'info');
+        return false;
       }
     } catch (error) {
-      this.showToast(error instanceof Error ? error.message : String(error), 'error');
-      return;
+      if (this.state.project === project && canOpen()) this.showToast(error instanceof Error ? error.message : String(error), 'error');
+      return false;
     }
-    if (this.state.project !== project) return;
+    if (this.state.project !== project || !canOpen()) return false;
     if (this.diffOpen) this.closeDiff();
     this.expandTo(path);
-    await this.openFile(path, false);
+    if (project.files.includes(path)) await this.openFile(path, false);
+    else this.tabs.activate(path);
     await this.editorLoad;
     const tab = this.tabs.active;
-    if (this.state.project === project && tab?.path === path && this.editor.isShowing(tab)) this.editor.goToLine(line, column);
+    if (this.state.project !== project || this.diffOpen || tab?.path !== path || !this.editor.isShowing(tab)) return false;
+    this.editor.goToLine(line, column);
+    return true;
+  }
+
+  private canGoToDefinition(tab: Tab | null): tab is Tab {
+    return Boolean(tab && !this.diffOpen && syntaxLanguageFor(tab.path) === 'typescript' && this.editor.isShowing(tab));
+  }
+
+  private async goToDefinition(): Promise<void> {
+    const project = this.state.project;
+    const tab = this.tabs.active;
+    if (!project || !this.canGoToDefinition(tab)) return;
+
+    this.definitionLookup?.abort();
+    const lookup = new AbortController();
+    this.definitionLookup = lookup;
+    const { signal } = lookup;
+    const { doc, selection } = this.editor.view.state;
+    const offset = selection.main.head;
+    const line = doc.lineAt(offset);
+    const origin = { path: tab.path, line: line.number, column: offset - line.from + 1 };
+    const canOpen = () => !signal.aborted && this.state.project === project && this.tabs.active === tab
+      && this.canGoToDefinition(tab) && this.editor.view.state.doc === doc && this.editor.view.state.selection.main.head === offset;
+
+    try {
+      const { files } = await this.collectProjectTypeInputs(project, signal);
+      if (!canOpen()) return;
+      const definitions = await this.capabilities.findProjectDefinitions(files, origin.path, offset, signal);
+      if (!canOpen()) return;
+      if (!definitions.length) {
+        this.showToast(t('navigation.noDefinition'), 'info');
+        return;
+      }
+      if (await this.goToProjectLocation(project, definitions[0], canOpen)) {
+        if (this.definitionHistory?.project !== project) this.definitionHistory = { project, locations: [] };
+        this.definitionHistory.locations.push(origin);
+      }
+    } catch (error) {
+      if (canOpen()) this.showToast(t('navigation.definitionError', { message: error instanceof Error ? error.message : String(error) }), 'error');
+    } finally {
+      if (this.definitionLookup === lookup) this.definitionLookup = undefined;
+    }
+  }
+
+  private async goBackFromDefinition(): Promise<void> {
+    const history = this.definitionHistory;
+    if (!history || history.project !== this.state.project) return;
+    this.definitionLookup?.abort();
+    const location = history.locations.pop();
+    if (location) await this.goToProjectLocation(history.project, location);
   }
 
   private goToError(direction: 1 | -1): boolean {
@@ -4075,6 +4447,13 @@ export class App {
       { id: 'language-ru', label: t('command.languageRussian'), icon: 'globe', group: 'commands', run: () => this.setLanguage('ru') },
       { id: 'language-zh', label: t('command.languageChinese'), icon: 'globe', group: 'commands', run: () => this.setLanguage('zh-CN') },
     ];
+    if (this.canGoToDefinition(active)) {
+      commands.push({ id: 'definition', label: t('navigation.definition'), hint: definitionKeys, icon: 'link', group: 'commands', run: () => this.goToDefinition() });
+    }
+    const history = this.definitionHistory;
+    if (history && history.project === project && history.locations.length) {
+      commands.push({ id: 'navigation-back', label: t('navigation.back'), hint: navigationBackKeys, icon: 'clock', group: 'commands', run: () => this.goBackFromDefinition() });
+    }
     if (this.state.installAvailable) {
       commands.push({ id: 'install', label: t('command.install'), icon: 'download', group: 'commands', run: () => void this.installPwa() });
     }
@@ -4184,14 +4563,15 @@ export class App {
 
   private bindGlobalEvents(): void {
     document.addEventListener('keydown', (event) => this.onGlobalKeydown(event), true);
+    window.addEventListener('focus', () => void this.refreshOpenLocalFiles());
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState !== 'hidden' || !this.state.project) return;
-      const texts = new Map<string, string>();
+      const drafts = new Map<string, WorkspaceDraft>();
       for (const tab of this.tabs.tabs) {
-        const text = tab.dirty ? this.tabText(tab) : undefined;
-        if (text !== undefined) texts.set(tab.path, text);
+        const draft = tab.dirty ? this.tabDraft(tab) : undefined;
+        if (draft) drafts.set(tab.path, draft);
       }
-      void this.drafts.record(this.state.project.id, texts).catch(() => undefined);
+      void this.drafts.record(this.state.project.id, drafts).catch(() => undefined);
     });
     window.addEventListener('beforeunload', (event) => {
       if (this.tabs.tabs.some((tab) => tab.dirty)) {
@@ -4204,7 +4584,7 @@ export class App {
   }
 
   private onGlobalKeydown(event: KeyboardEvent): void {
-    if (event.isComposing) return;
+    if (event.isComposing || this.localConflictDialog?.open) return;
     const key = event.key.toLowerCase();
     const cmd = isMac ? event.metaKey : event.ctrlKey;
 
@@ -4234,6 +4614,22 @@ export class App {
         && !this.editor.view.contentDOM.contains(target)) return;
       if (this.goToError(errorDirection)) event.preventDefault();
       return;
+    }
+
+    if (!event.defaultPrevented && !this.popover && !this.palette && !this.gitDialog && this.editor.view.hasFocus) {
+      const definition = event.key === 'F12' && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
+      if ((definition || (cmd && event.shiftKey && !event.altKey && event.code === 'Period')) && this.canGoToDefinition(this.tabs.active)) {
+        event.preventDefault();
+        if (!event.repeat) void this.goToDefinition();
+        return;
+      }
+      const history = this.definitionHistory;
+      if (cmd && event.shiftKey && !event.altKey && event.code === 'Comma'
+        && history && history.project === this.state.project && history.locations.length) {
+        event.preventDefault();
+        if (!event.repeat) void this.goBackFromDefinition();
+        return;
+      }
     }
 
     if (cmd && !event.shiftKey && key === 'k') { event.preventDefault(); this.openPalette(); return; }

@@ -3,7 +3,7 @@ import { t, type MessageKey } from './i18n';
 import type { FileSyntaxLanguage } from './capability-context';
 import { PythonRunner } from './services/python';
 import type { FileChecker, SyntaxIssue, SyntaxLanguage as WorkerLanguage } from './services/syntax';
-import type { ProjectTypeChecker, ProjectTypeDiagnostic } from './services/project-typescript';
+import type { ProjectCodeLocation, ProjectTypeChecker, ProjectTypeDiagnostic, ProjectTypeFiles } from './services/project-typescript';
 
 const AUTOLOAD_KEY = 'daymark.capabilities.autoload';
 export const PROJECT_TYPES_CAPABILITY = 'typescript-project';
@@ -151,6 +151,7 @@ export class CapabilityManager {
   private readonly fileCheckLoads = new Map<FileCheckCapabilityId, symbol>();
   private readonly fileCheckErrors = new Map<string, string>();
   private projectTypes: ProjectTypeChecker | null = null;
+  private projectTypesStartup: Promise<ProjectTypeChecker> | undefined;
   private projectTypesLoad: symbol | undefined;
   private projectTypesError = '';
   private python: PythonRunner | null = null;
@@ -386,11 +387,7 @@ export class CapabilityManager {
     this.projectTypesError = '';
     this.set(PROJECT_TYPES_CAPABILITY, 'starting', 0.2);
     try {
-      const { ProjectTypeChecker } = await import('./services/project-typescript');
-      if (this.projectTypesLoad !== load) return;
-      const checker = new ProjectTypeChecker();
-      this.projectTypes = checker;
-      await checker.ready();
+      await this.loadProjectTypeChecker();
       if (this.projectTypesLoad === load) this.set(PROJECT_TYPES_CAPABILITY, 'ready', 1);
     } catch (error) {
       if (this.projectTypesLoad === load) this.failProjectTypes(error);
@@ -401,8 +398,7 @@ export class CapabilityManager {
 
   disableProjectTypes(): void {
     this.projectTypesLoad = undefined;
-    this.projectTypes?.dispose();
-    this.projectTypes = null;
+    this.stopProjectTypeChecker();
     this.set(PROJECT_TYPES_CAPABILITY, 'idle', 0);
   }
 
@@ -421,9 +417,44 @@ export class CapabilityManager {
     }
   }
 
-  private failProjectTypes(error: unknown): void {
+  async findProjectDefinitions(files: ProjectTypeFiles, path: string, offset: number, signal: AbortSignal): Promise<ProjectCodeLocation[]> {
+    const checker = await this.loadProjectTypeChecker();
+    signal.throwIfAborted();
+    try {
+      return await checker.findDefinitions(files, path, offset);
+    } catch (error) {
+      if (this.projectTypes === checker && checker.failed) {
+        if (this.getStatus(PROJECT_TYPES_CAPABILITY) === 'ready') this.failProjectTypes(error);
+        else this.stopProjectTypeChecker();
+      }
+      throw error;
+    }
+  }
+
+  private loadProjectTypeChecker(): Promise<ProjectTypeChecker> {
+    if (this.projectTypesStartup && !this.projectTypes?.failed) return this.projectTypesStartup;
+    const startup = import('./services/project-typescript').then(async ({ ProjectTypeChecker }) => {
+      if (this.projectTypesStartup !== startup) throw new Error(t('problems.disabled'));
+      const checker = new ProjectTypeChecker();
+      this.projectTypes = checker;
+      await checker.ready();
+      return checker;
+    }).catch((error: unknown) => {
+      if (this.projectTypesStartup === startup) this.stopProjectTypeChecker();
+      throw error;
+    });
+    this.projectTypesStartup = startup;
+    return startup;
+  }
+
+  private stopProjectTypeChecker(): void {
+    this.projectTypesStartup = undefined;
     this.projectTypes?.dispose();
     this.projectTypes = null;
+  }
+
+  private failProjectTypes(error: unknown): void {
+    this.stopProjectTypeChecker();
     this.projectTypesError = error instanceof Error ? error.message : String(error);
     this.set(PROJECT_TYPES_CAPABILITY, 'error', 0);
   }

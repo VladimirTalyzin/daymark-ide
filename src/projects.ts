@@ -1,5 +1,5 @@
 import demoData from './data/demo.json';
-import type { FileNode, ProjectKind, ProjectMeta, ProjectSource } from './types';
+import type { FileNode, LocalFileSnapshot, ProjectKind, ProjectMeta, ProjectSource } from './types';
 import { basename, extname, formatBytes } from './dom';
 import { loadOverlay, writeOverlay } from './git/storage';
 import { t } from './i18n';
@@ -268,14 +268,43 @@ async function findLocalFile(root: AnyDirHandle, path: string): Promise<AnyFileH
   }
 }
 
-async function writeLocalFile(handle: AnyFileHandle, value: string | Blob): Promise<void> {
+async function writeLocalFile(handle: AnyFileHandle, value: string | Blob, beforeClose?: () => Promise<boolean>): Promise<void> {
   const writable = await handle.createWritable();
   try {
     await writable.write(value);
+    if (beforeClose && !await beforeClose()) {
+      await writable.abort?.();
+      return;
+    }
     await writable.close();
   } catch (error) {
     await writable.abort?.().catch(() => undefined);
     throw error;
+  }
+}
+
+async function revisionOf(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  return Array.from(hash, (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+async function readLocalSnapshot(root: AnyDirHandle, path: string): Promise<LocalFileSnapshot> {
+  try {
+    const handle = await findLocalFile(root, path);
+    if (!handle) return { revision: null, text: null };
+    const file = await handle.getFile();
+    if (file.size > 2 * 1024 * 1024) throw new Error(t('error.fileTooLarge', { size: formatBytes(file.size) }));
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    return { revision: await revisionOf(bytes), text: new TextDecoder().decode(bytes) };
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'NotFoundError') return { revision: null, text: null };
+    throw error;
+  }
+}
+
+async function requestWriteAccess(handle: AnyFileHandle): Promise<void> {
+  if (handle.requestPermission && await handle.requestPermission({ mode: 'readwrite' }) !== 'granted') {
+    throw new Error(t('error.writeDenied'));
   }
 }
 
@@ -326,12 +355,37 @@ async function indexLocalProject(root: AnyDirHandle, id: string): Promise<Projec
     async writeFile(path, value) {
       const handle = handles.get(path);
       if (!handle) throw new Error(t('error.fileNotFound', { path }));
-      if (handle.requestPermission) {
-        const permission = await handle.requestPermission({ mode: 'readwrite' });
-        if (permission !== 'granted') throw new Error(t('error.writeDenied'));
-      }
+      await requestWriteAccess(handle);
       await writeLocalFile(handle, value);
     },
+    readLocalFile: (path) => readLocalSnapshot(root, path),
+    saveLocalFile: (path, value, expectedRevision) => withWorkspaceLock(id, async () => {
+      const disk = await readLocalSnapshot(root, path);
+      if (disk.revision !== expectedRevision) return { saved: false, disk };
+
+      const revision = await revisionOf(new TextEncoder().encode(value));
+      let handle = await findLocalFile(root, path);
+      let beforeWrite = disk.revision;
+      if (beforeWrite === null && !handle) {
+        const { dir, name } = await folderForFile(root, path, true);
+        handle = await dir.getFileHandle(name, { create: true });
+        beforeWrite = await revisionOf(new Uint8Array());
+      } else if (beforeWrite === null || !handle) {
+        return { saved: false, disk: await readLocalSnapshot(root, path) };
+      }
+      await requestWriteAccess(handle);
+      let conflict: LocalFileSnapshot | undefined;
+      await writeLocalFile(handle, value, async () => {
+        const latest = await readLocalSnapshot(root, path);
+        if (latest.revision === beforeWrite) return true;
+        conflict = latest;
+        return false;
+      });
+      if (conflict) return { saved: false, disk: conflict };
+      handles.set(path, handle);
+      if (disk.revision === null) updateTree();
+      return { saved: true, revision };
+    }),
     async createFile(path, value) {
       if (await findLocalFile(root, path)) throw new Error(t('tree.fileExists', { path }));
       const { dir, name } = await folderForFile(root, path, true);
@@ -498,6 +552,9 @@ export async function createGitHubProject(input: string | GitHubProjectLocation,
     tree,
     files: flattenFiles(tree),
     readOnly: false,
+    readAvailableFile(path) {
+      return Object.hasOwn(overlay, path) ? overlay[path] ?? undefined : cache.get(path);
+    },
     async readFile(path, signal) {
       signal?.throwIfAborted();
       if (Object.hasOwn(overlay, path)) {
