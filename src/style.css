@@ -549,7 +549,41 @@ button:disabled { cursor: default; }
 .editor-diagnostic-fixes { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; width: 100%; margin-top: 3px; }
 .editor-diagnostic-fixes .editor-diagnostic-source { flex-basis: 100%; }
 .editor-diagnostic-fixes .btn { max-width: 100%; height: auto; min-height: 25px; padding-block: 4px; white-space: normal; text-align: left; }
+.editor-quick-fix-choices { display: grid; gap: 4px; }
+.editor-quick-fix-choice {
+  display: grid; gap: 3px; justify-items: start; padding: 6px 8px; text-align: start;
+  background: var(--surface-2); color: var(--text); border: 1px solid var(--border); border-radius: var(--radius);
+}
+.editor-quick-fix-choice:hover { background: var(--accent-soft); border-color: var(--accent-line); }
+.editor-quick-fix-choice small { color: var(--text-2); }
+.editor-diagnostic-details:has(.editor-fix-preview) { width: min(600px, calc(100vw - 32px)); }
+.editor-fix-preview { display: grid; gap: 6px; margin-block: 8px; max-height: min(230px, 36vh); overflow: auto; }
+.editor-fix-preview-chunk {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr)); gap: 4px;
+}
+.editor-fix-preview-chunk > div {
+  min-width: 0; padding: 5px 7px; border: 1px solid var(--border);
+  border-inline-start: 2px solid var(--preview-color); border-radius: 4px;
+  background: color-mix(in srgb, var(--preview-color) 7%, var(--surface));
+}
+.editor-fix-before { --preview-color: var(--danger); }
+.editor-fix-after { --preview-color: var(--success); }
+.editor-fix-preview pre { margin: 3px 0 0; overflow: auto; font: 11px/1.5 var(--mono); white-space: pre; }
+.editor-fix-confirm-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
 .editor-wrap:not(.has-tab) .editor-host { visibility: hidden; }
+.cm-editor.has-quick-fix-overview { --quick-fix-rail-width: 17px; }
+.cm-editor.has-quick-fix-overview > .cm-scroller { margin-inline-start: var(--quick-fix-rail-width); }
+.editor-quick-fix-overview {
+  position: absolute; z-index: 4; inset-inline-start: 0; width: var(--quick-fix-rail-width, 0px);
+  background: var(--bg-2); border-inline-end: 1px solid var(--border);
+}
+.editor-quick-fix-overview[hidden] { display: none; }
+.editor-quick-fix-marker {
+  position: absolute; inset-inline: 1px; display: grid; place-items: center; height: 12px;
+  padding: 0; border: 0; border-radius: 3px; background: transparent; color: var(--accent);
+}
+.editor-quick-fix-marker:hover, .editor-quick-fix-marker[data-count]:not([data-count="1"]) { background: var(--accent-soft); }
+.editor-quick-fix-marker:focus-visible { outline-offset: -1px; }
 .editor-error-overview { position: absolute; z-index: 4; width: 10px; pointer-events: none; }
 .editor-error-overview.has-mixed-markers { width: 20px; }
 .editor-error-count {

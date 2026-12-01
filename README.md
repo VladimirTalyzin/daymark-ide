@@ -2,7 +2,7 @@
 
 Daymark aims to give everyone a fast, free IDE that runs in a browser and can be installed as a desktop web app. Open a local folder or a GitHub repository, edit your code with CodeMirror 6, and commit and push from the same window. Tools such as Python and code formatting load when you use them, keeping startup fast.
 
-[Project website](https://daymark.pautina.net) · [Install locally](#install-locally) · [Contribute](#contribute) · [Инструкция на русском](#установка-и-участие)
+[Project website](https://daymark.pautina.net) · [Install locally](#install-locally) · [Contribute](#contribute) · [License](LICENSE) · [Инструкция на русском](#установка-и-участие)
 
 ![Daymark IDE — dark theme](docs/screenshot.png)
 
@@ -75,6 +75,7 @@ The browser core opens as a PWA, edits and searches local folders and GitHub wor
 - **Prettier.** `Ctrl/Cmd+Shift+F` for JS/TS, HTML, CSS, JSON, Markdown, YAML. Plugins load lazily in a separate chunk.
 - **GitHub read/write.** Tree through the Git Trees API, files through Blobs, editable GitHub working copies, commit and push through the Git Data API.
 - **Capability Center** (`Alt+4`). Cards follow the active file, then project markers such as `composer.json`, `pyproject.toml` and `tsconfig.json`. Enable syntax checks, Ruff or Mago browser analysis, browser Python or the local agent when needed.
+- **Diagnostics and quick fixes.** Inspect warnings and errors, then review and apply available Python, PHP, JavaScript and TypeScript fixes from the editor's left strip. [Quick fixes](#quick-fixes)
 
 ![Capability Center](docs/screenshot-capabilities.png)
 
@@ -125,7 +126,7 @@ Enable **Ruff WASM (Python)** or **Mago WASM (PHP)** in **Capabilities** (`Alt+4
 
 В «Возможностях» (`Alt+4`) можно включить **Ruff WASM (Python)** и **Mago WASM (PHP)**. Они проверяют открытую вкладку с несохранёнными правками прямо в браузере. В «Проблемах» (`Alt+7`) видны коды правил и места в файле. Жёлтые метки у полосы прокрутки ведут к предупреждениям, красные — к ошибкам.
 
-Click an underlined diagnostic or its row in **Problems** to see its rule, any extra context, and documentation when available. `Ctrl/Cmd + .` opens the same details at the cursor. Choose an available quick fix to edit the current file. Use Undo to revert it.
+Click an underlined diagnostic or its row in **Problems** to see the rule, the analyzer's explanation, and documentation when available. `Ctrl/Cmd+.` opens the same details at the cursor.
 
 **TypeScript types (tsc)** is off by default and supports **Load on startup**. The checker loads the TypeScript 6.0.3 compiler and its standard type definitions in a worker. It follows `tsconfig.json` or `jsconfig.json` and project references, uses compiler defaults when no configuration is present and runs in `noEmit` mode. Enable `checkJs` in the project configuration for JavaScript diagnostics and fixes. **Problems** groups project diagnostics by file. `F2` and `Shift+F2` move between errors in the current file.
 
@@ -135,13 +136,29 @@ In a TypeScript file, place the cursor on a symbol and choose **Go to TypeScript
 
 Откройте «Возможности» (`Alt+4`) и включите проверку нужного языка. Редактор подчеркнёт синтаксические ошибки в текущем файле. Нажмите на счётчик ошибок в правом верхнем углу редактора, чтобы открыть панель «Проблемы» (`Alt+7`). Чтобы перейти к ошибке, выберите её в списке или нажмите на красную отметку на полосе прокрутки редактора. Для перехода к следующей ошибке нажмите `F2`, к предыдущей — `Shift+F2`. В macOS также работают `Control+Command+↓` и `Control+Command+↑`. Проверка JavaScript и TypeScript использует парсер редактора, PHP и Python загружают отдельные инструменты. Если инструмент нужен при каждом запуске, отметьте «Загружать при запуске» на его карточке.
 
-Нажмите на подчёркивание в коде или на строку в «Проблемах», чтобы увидеть код правила, пояснение и ссылку на документацию, если они доступны. `Ctrl/Cmd + .` открывает ту же карточку под курсором. Выберите доступное быстрое исправление, чтобы изменить текущий файл. Правку можно отменить обычной командой отмены.
+Нажмите на подчёркивание в коде или на строку в «Проблемах», чтобы увидеть код правила, пояснение анализатора и ссылку на документацию, если они доступны. `Ctrl/Cmd+.` открывает ту же карточку под курсором.
 
 «Типы TypeScript (tsc)» по умолчанию выключены. На карточке можно включить «Загружать при запуске». Компилятор и стандартные объявления типов загружаются в отдельный воркер. Компилятор учитывает `tsconfig.json` или `jsconfig.json` и ссылки на другие проекты, при отсутствии конфигурации использует стандартные настройки и работает в режиме `noEmit`. Для диагностики и исправлений JavaScript включите `checkJs` в конфигурации проекта. Панель «Проблемы» группирует диагностику проекта по файлам. `F2` и `Shift+F2` перемещают между ошибками текущего файла.
 
 Поставьте курсор на имя в файле TypeScript и выберите в палитре команд «Перейти к определению в TypeScript». Daymark учитывает настройки импортов из `tsconfig.json` и несохранённый текст открытых вкладок. Команда «Вернуться после перехода к определению» возвращает курсор на исходное место. Для навигации компилятор загружается по запросу, даже если диагностика выключена.
 
 Проверка учитывает несохранённые правки в открытых файлах. В локальном проекте Daymark читает объявления типов и метаданные из доступных каталогов `node_modules` внутри выбранной папки. Для проекта GitHub объявления типов берутся из репозитория и его рабочей копии в Daymark. Для зависимостей, содержащих только JavaScript, компилятор может сообщить об ошибке разрешения модуля.
+
+### Quick fixes
+
+1. In **Capabilities** (`Alt+4`), enable **Ruff WASM (Python)**, **Mago WASM (PHP)**, or **TypeScript types (tsc)** for TypeScript and JavaScript. For JavaScript diagnostics, enable `checkJs` in `jsconfig.json` or `tsconfig.json`.
+2. Click a lightning marker in the editor's left strip. The strip covers the entire open file, including lines outside the viewport. Nearby fixes share a marker. If it opens a list, select the fix you want to review.
+3. Compare **Before** and **After**, then choose **Apply** to change the current file or **Cancel** to close the preview. Press `Ctrl/Cmd+Z` to undo an applied fix.
+
+For example, Ruff's **Organize imports** sorts the import block flagged by rule `I001`. The left strip disappears and gives the editor the full width when the active file has no applicable fixes.
+
+### Быстрые исправления
+
+1. В «Возможностях» (`Alt+4`) включите **Ruff WASM (Python)**, **Mago WASM (PHP)** или «Типы TypeScript (tsc)» для TypeScript и JavaScript. Для диагностики JavaScript включите `checkJs` в `jsconfig.json` или `tsconfig.json`.
+2. Нажмите на метку с молнией слева от кода. Полоса показывает исправления по всему открытому файлу, включая строки за пределами видимой области. Близкие предложения объединяются в одну метку. Если открылся список, выберите нужное исправление.
+3. Сравните «До» и «После». Нажмите «Применить», чтобы изменить текущий файл, или «Отмена», чтобы закрыть предпросмотр. Применённую правку можно отменить через `Ctrl/Cmd+Z`.
+
+Например, действие **Organize imports** сортирует блок импортов, отмеченный правилом Ruff `I001`. Когда в активном файле нет применимых исправлений, левая полоса исчезает и освобождает место для кода.
 
 ## Keyboard shortcuts
 
@@ -261,6 +278,12 @@ Ruff, PHPStan and project test runners use the local installation and configurat
 - Normal pushes only touch the selected branch and are fast-forward only. The single exception is the one-time bootstrap of a repository with no commits: Daymark verifies that the temporary tree contains only `.gitkeep`, then force-replaces it with the real root commit.
 - Python console code runs in a worker on the same origin as Daymark. Run code you trust.
 - The service worker never caches API responses or private data.
+
+## License / Лицензия
+
+Daymark's original project files are available under the [Zero-Clause BSD license (0BSD)](LICENSE). It permits use, modification, and redistribution for any purpose, including commercial use, without requiring attribution. Third-party components are governed by their own licenses. The bundled [Ruff](public/licenses/ruff-wasm-web.txt) and [Mago](public/licenses/mago-1.62.0) notices are included in the repository.
+
+Собственные материалы проекта Daymark доступны по [лицензии Zero-Clause BSD (0BSD)](LICENSE). Она разрешает использовать, изменять и распространять их в любых целях, в том числе коммерческих, без обязательного указания авторства. Для сторонних компонентов действуют их собственные лицензии. В репозитории есть лицензионные уведомления [Ruff](public/licenses/ruff-wasm-web.txt) и [Mago](public/licenses/mago-1.62.0).
 
 ## Credits
 

@@ -9,8 +9,9 @@ import type { ProjectSource, Tab } from './types';
 import { extname } from './dom';
 import { i18n, t } from './i18n';
 import { phrasesFor } from './editor/phrases';
-import { diagnosticDetails, editorDiagnostic, showDiagnosticAt } from './editor/diagnostic-details';
+import { diagnosticDetails, editorDiagnostic, showDiagnosticAt, showQuickFixes } from './editor/diagnostic-details';
 import { errorOverview } from './editor/error-overview';
+import { quickFixOverview } from './editor/quick-fix-overview';
 import { syntaxLanguageFor } from './capability-context';
 import type { SyntaxIssue } from './services/syntax';
 
@@ -195,6 +196,7 @@ export class EditorHost {
         transaction.docChanged ? { effects: setDiagnosticsEffect.of([]) } : null,
       ),
       errorOverview(() => callbacks.onOpenProblems(), (position) => this.goToPosition(position)),
+      quickFixOverview(showQuickFixes),
     ];
     this.view = new EditorView({
       parent: host,
